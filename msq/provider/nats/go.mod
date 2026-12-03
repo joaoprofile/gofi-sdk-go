@@ -21,7 +21,7 @@ require (
 	github.com/go-playground/validator/v10 v10.30.2 // indirect
 	github.com/google/go-tpm v0.9.8 // indirect
 	github.com/joaoprofile/gofi-sdk-go/base v0.2.20 // indirect
-	github.com/klauspost/compress v1.20.0 // indirect
+	github.com/klauspost/compress v1.20.2 // indirect
 	github.com/leodido/go-urn v1.4.0 // indirect
 	github.com/minio/highwayhash v1.0.4 // indirect
 	github.com/nats-io/jwt/v2 v2.8.2 // indirect
