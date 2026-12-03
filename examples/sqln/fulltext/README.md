@@ -78,6 +78,9 @@ databases).
 | Match, rank, page by relevance | `criteria.Match`, `Query.SelectRelevance`, `pagination.NewSort("relevance", DESC)` |
 | `cafe eletrica`, `"phrase"`, `"two words"~3`, `-word`, `a OR b` | `fts.Websearch` (default) |
 | Search as you type | `.Mode(fts.Prefix)` |
+| One search box: operators when typed, else every word a prefix | `.Mode(fts.Auto)` |
+| Prefixes on the words as written, not on their stems (PostgreSQL): `camis` finds "Camisetas", not "Cama"; with `Auto`, a word of `fts.WholeWordLength` (6) characters or more also matches by its stem (`bolsas` finds "Bolsa") | `fts.Spec{PrefixLexemes: true}` |
+| Dynamic filter (`SEARCH`): relevance order, code by equality | `filter.Field{Search, SearchExact}`, `QueryParam.Order`, sort field `relevance` |
 | Only stopwords or punctuation | `fts.ErrEmptySearch` → empty page |
 
 ### Did you mean

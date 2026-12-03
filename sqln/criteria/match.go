@@ -1,8 +1,10 @@
 package criteria
 
 import (
+	"errors"
 	"fmt"
 	"slices"
+	"strings"
 
 	"github.com/joaoprofile/gofi-sdk-go/sqln/driver"
 	"github.com/joaoprofile/gofi-sdk-go/sqln/fts"
@@ -21,6 +23,20 @@ import (
 // Queries run through the sqln manager check the index exists first.
 func Match(s fts.Search) Predicate {
 	return Predicate{operator: driver.Search, search: &s}
+}
+
+// MatchOrEqual is Match(s), also true where any of columns equals one of
+// values, so a code the full-text parser splits (e.g. "AB-12/3") is still
+// found, through the columns' own indexes. values bind once, as an array,
+// where the dialect allows (c1 = ANY($n) OR c2 = ANY($n)), else as an IN
+// list per column. When s leaves no searchable word, only the equality
+// remains. columns must be column references; without values it is Match(s).
+func MatchOrEqual(s fts.Search, columns []string, values []string) Predicate {
+	p := Match(s)
+	if len(values) > 0 {
+		p.exact, p.value = columns, values
+	}
+	return p
 }
 
 // ByRelevance orders by the relevance of s on its index, most relevant first.
@@ -108,63 +124,199 @@ const (
 // textExpr binds the search strings of s and renders its match condition,
 // relevance, or the highlighted column.
 func (b *builder) textExpr(s *fts.Search, kind textKind, column string) string {
+	t, err := b.textTarget(s)
+	if err == nil {
+		var expr string
+		if expr, err = t.render(kind, column, b.nextParam); err == nil {
+			return expr
+		}
+	}
+	b.fail(err)
+	return ""
+}
+
+// textTarget is what renders a search: the dialect, the index, the
+// qualifier of its columns and the parsed search.
+type textTarget struct {
+	fd        driver.FullTextDialect
+	def       *driver.TextIndex
+	qualifier string
+	q         driver.TextQuery
+}
+
+func (b *builder) textTarget(s *fts.Search) (textTarget, error) {
 	fd, ok := b.dialect.(driver.FullTextDialect)
 	if !ok {
-		b.fail(fmt.Errorf("%w: %w: %T", ErrInvalidValue, fts.ErrUnsupported, b.dialect))
-		return ""
+		return textTarget{}, fmt.Errorf("%w: %w: %T", ErrInvalidValue, fts.ErrUnsupported, b.dialect)
 	}
 	q, err := s.Query()
 	if err != nil {
-		b.fail(fmt.Errorf("%w: %w", ErrInvalidValue, err))
-		return ""
+		return textTarget{}, fmt.Errorf("%w: %w", ErrInvalidValue, err)
 	}
-	qualifier, ok := b.qualifier(s)
-	if !ok {
-		return ""
+	qualifier, err := b.qualifier(s)
+	if err != nil {
+		return textTarget{}, err
 	}
-	def := s.Index().Definition()
+	return textTarget{fd: fd, def: s.Index().Definition(), qualifier: qualifier, q: q}, nil
+}
+
+func (t textTarget) render(kind textKind, column string, bind func(any) string) (string, error) {
 	var expr string
+	var ok bool
 	switch kind {
 	case textRank:
-		expr, ok = fd.TextRank(def, qualifier, q, b.nextParam)
+		expr, ok = t.fd.TextRank(t.def, t.qualifier, t.q, bind)
 	case textHighlight:
-		if !slices.ContainsFunc(def.Columns, func(c driver.TextColumn) bool { return c.Name == column }) {
-			b.fail(fmt.Errorf("%w: %q is not a column of full-text index %s", ErrInvalidField, column, def.Name))
-			return ""
+		if !slices.ContainsFunc(t.def.Columns, func(c driver.TextColumn) bool { return c.Name == column }) {
+			return "", fmt.Errorf("%w: %q is not a column of full-text index %s", ErrInvalidField, column, t.def.Name)
 		}
-		expr, ok = fd.TextHighlight(def, qualifier, column, q, b.nextParam)
+		expr, ok = t.fd.TextHighlight(t.def, t.qualifier, column, t.q, bind)
 	default:
-		expr, ok = fd.TextMatch(def, qualifier, q, b.nextParam)
+		expr, ok = t.fd.TextMatch(t.def, t.qualifier, t.q, bind)
 	}
 	if !ok {
-		b.fail(fmt.Errorf("%w: %w", ErrInvalidValue, fts.ErrEmptySearch))
-		return ""
+		return "", fmt.Errorf("%w: %w", ErrInvalidValue, fts.ErrEmptySearch)
 	}
-	return expr
+	return expr, nil
+}
+
+// writeMatch writes the full-text condition of p, OR'ed with its equality
+// columns (MatchOrEqual). The first match written is kept for
+// BuildClauseRanked.
+func (b *builder) writeMatch(p Predicate) {
+	r := &textRanking{}
+	parts := make([]string, 0, 1+len(p.exact))
+	t, err := b.textTarget(p.search)
+	if err == nil {
+		var expr string
+		if expr, err = t.render(textMatch, "", r.bind(b.nextParam)); err == nil {
+			r.target = t
+			parts = append(parts, expr)
+		}
+	}
+	if err != nil && (len(p.exact) == 0 || !errors.Is(err, fts.ErrEmptySearch)) {
+		b.fail(err)
+		return
+	}
+	if len(p.exact) > 0 {
+		r.exact = b.equalAny(p.exact, p.value)
+		if r.exact == nil {
+			return
+		}
+		parts = append(parts, r.exact...)
+	}
+	if len(parts) == 1 {
+		b.write(parts[0])
+	} else {
+		b.write("(", strings.Join(parts, " OR "), ")")
+	}
+	if b.ranking == nil {
+		b.ranking = r
+	}
+}
+
+// equalAny renders, per column, the column equal to one of values: one
+// array parameter shared by every column where the dialect binds arrays,
+// else an IN list per column. nil after a failure, recorded in b.
+func (b *builder) equalAny(columns []string, values any) []string {
+	for _, c := range columns {
+		if !b.checkField(c, false) {
+			return nil
+		}
+	}
+	out := make([]string, len(columns))
+	if ad, ok := b.dialect.(driver.ArrayDialect); ok && isTypedSlice(values) {
+		param := b.nextParam(values)
+		for i, c := range columns {
+			out[i] = ad.ArrayMembership(c, param, false)
+		}
+		return out
+	}
+	list, _ := toSlice(values)
+	for i, c := range columns {
+		params := make([]string, len(list))
+		for j, v := range list {
+			params[j] = b.nextParam(v)
+		}
+		out[i] = c + " IN (" + strings.Join(params, ", ") + ")"
+	}
+	return out
+}
+
+// textRanking is what the first match of a clause bound, so its rows can be
+// ordered without binding anything again.
+type textRanking struct {
+	target textTarget // zero when only the equality was written
+	bound  []boundText
+	exact  []string // the equality conditions written
+}
+
+type boundText struct{ value, param string }
+
+// bind records the search strings bind binds.
+func (r *textRanking) bind(bind func(any) string) func(any) string {
+	return func(v any) string {
+		param := bind(v)
+		if s, ok := v.(string); ok {
+			r.bound = append(r.bound, boundText{s, param})
+		}
+		return param
+	}
+}
+
+// order ranks the rows best first: an equality hit, then the relevance. It
+// reads the placeholders the match bound, so it is nil when the dialect's
+// placeholders are positional (?), where each one consumes a new parameter.
+func (r *textRanking) order(d driver.FilterDialect) []string {
+	if r == nil || d.Param(1) == d.Param(2) {
+		return nil
+	}
+	var order []string
+	if len(r.exact) > 0 {
+		// IS TRUE: a NULL column makes the condition NULL, which DESC sorts first.
+		order = append(order, "("+strings.Join(r.exact, " OR ")+") IS TRUE "+DESC)
+	}
+	if r.target.fd == nil {
+		return order
+	}
+	reused := true
+	rank, err := r.target.render(textRank, "", func(v any) string {
+		if s, ok := v.(string); ok {
+			for _, b := range r.bound {
+				if b.value == s {
+					return b.param
+				}
+			}
+		}
+		reused = false
+		return ""
+	})
+	if err == nil && reused {
+		order = append(order, rank+" "+DESC)
+	}
+	return order
 }
 
 // qualifier is the alias set by Search.On, else the alias of the index's
 // table among the query's FROM and JOIN tables. A bare clause (BuildClause)
 // has no tables: its columns stay unqualified.
-func (b *builder) qualifier(s *fts.Search) (string, bool) {
+func (b *builder) qualifier(s *fts.Search) (string, error) {
 	if q := s.Qualifier(); q != "" {
 		if !driver.IsIdentifier(q) {
-			b.fail(fmt.Errorf("%w: search qualifier %q is not an alias", ErrInvalidField, q))
-			return "", false
+			return "", fmt.Errorf("%w: search qualifier %q is not an alias", ErrInvalidField, q)
 		}
-		return q, true
+		return q, nil
 	}
 	if b.tables == nil {
-		return "", true
+		return "", nil
 	}
 	idx := s.Index()
 	switch qs := b.tables[idx.Table()]; len(qs) {
 	case 1:
-		return qs[0], true
+		return qs[0], nil
 	case 0:
-		b.fail(fmt.Errorf("%w: table %s of full-text index %s is not in the query; set Search.On", ErrInvalidField, idx.Table(), idx.Name()))
+		return "", fmt.Errorf("%w: table %s of full-text index %s is not in the query; set Search.On", ErrInvalidField, idx.Table(), idx.Name())
 	default:
-		b.fail(fmt.Errorf("%w: table %s of full-text index %s appears %d times; set Search.On", ErrInvalidField, idx.Table(), idx.Name(), len(qs)))
+		return "", fmt.Errorf("%w: table %s of full-text index %s appears %d times; set Search.On", ErrInvalidField, idx.Table(), idx.Name(), len(qs))
 	}
-	return "", false
 }

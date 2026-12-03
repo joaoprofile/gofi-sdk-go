@@ -29,8 +29,10 @@ type catalog struct {
 	tokenSize string
 	// MySQL: the checked collation and the column count of a weight index.
 	collation, groupColumns string
-	execs                   []string
-	lookups                 atomic.Int32
+	// PostgreSQL: the sample read by the prefix configuration.
+	prefixVector string
+	execs        []string
+	lookups      atomic.Int32
 }
 
 var (
@@ -90,6 +92,8 @@ func (s catalogStmt) Query([]driver.Value) (driver.Rows, error) {
 		return &catalogRows{values: []string{cmp.Or(s.c.collation, "accent-insensitive")}}, nil
 	case strings.Contains(s.q, "COUNT(*)"):
 		return &catalogRows{values: []string{cmp.Or(s.c.groupColumns, "1")}}, nil
+	case strings.Contains(s.q, "pg_ts_config"):
+		return &catalogRows{values: []string{cmp.Or(s.c.prefixVector, "missing")}}, nil
 	}
 	s.c.lookups.Add(1)
 	if s.c.comment == "" {
@@ -181,4 +185,28 @@ func TestApply(t *testing.T) {
 
 	require.NoError(t, fts.Apply(ctx, fts.Ensure, openCatalog(t, c), pg, products))
 	assert.Len(t, c.execs, 5)
+}
+
+// The prefix configuration is created only when missing: one made otherwise
+// under its name, here a stemming one, is caught by reading a sample.
+func TestCheckPrefixConfiguration(t *testing.T) {
+	ctx := context.Background()
+	pg := postgres.PostgresDialect{}
+	want, _ := prefixProducts.Comment(pg)
+	for _, tt := range []struct {
+		vector string
+		err    error
+	}{
+		{"", fts.ErrIndexMissing},
+		{"'camiset':1 'tenis':2", fts.ErrIndexMissing},
+		{"'camisetas':1 'tênis':2", fts.ErrIndexMissing},
+		{"'camisetas':1 'tenis':2", nil},
+	} {
+		err := fts.Check(ctx, openCatalog(t, &catalog{comment: want, prefixVector: tt.vector}), pg, prefixProducts)
+		if tt.err == nil {
+			assert.NoError(t, err, tt.vector)
+		} else {
+			assert.ErrorIs(t, err, tt.err, tt.vector)
+		}
+	}
 }

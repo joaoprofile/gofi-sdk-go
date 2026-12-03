@@ -17,6 +17,12 @@ type FullTextSearch = fts.Search
 // Match produces the full-text condition of s on its index (see criteria.Match).
 func Match(s FullTextSearch) Predicate { return criteria.Match(s) }
 
+// MatchOrEqual is Match(s), also true where any of columns equals one of
+// values (see criteria.MatchOrEqual).
+func MatchOrEqual(s FullTextSearch, columns []string, values []string) Predicate {
+	return criteria.MatchOrEqual(s, columns, values)
+}
+
 // ByRelevance orders a criteria query by the relevance of s, most relevant first.
 func ByRelevance(s FullTextSearch) CriteriaOrder { return criteria.ByRelevance(s) }
 

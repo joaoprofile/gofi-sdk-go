@@ -2,6 +2,8 @@ package sqln
 
 import (
 	"context"
+	"database/sql"
+	"database/sql/driver"
 	"strings"
 	"sync"
 	"testing"
@@ -112,4 +114,67 @@ func TestFullText_ConnectionChecksIndexesOnOpen(t *testing.T) {
 	})
 	require.NoError(t, err)
 	_ = conn.Close()
+}
+
+// pgConnDriver renders PostgreSQL SQL, pagination included, over the fake
+// database.
+type pgConnDriver struct{ fakeConnDriver }
+
+func (pgConnDriver) Name() connection.DriverName  { return "sqln-pg-testdriver" }
+func (pgConnDriver) Dialect() sqln_driver.Dialect { return postgres.PostgresDialect{} }
+
+// arrayConn accepts slice arguments, as PostgreSQL drivers do; every query
+// returns one count row.
+type arrayConn struct{ fakeConn }
+
+func (*arrayConn) CheckNamedValue(*driver.NamedValue) error { return nil }
+
+type arrayConnector struct{}
+
+func (arrayConnector) Connect(context.Context) (driver.Conn, error) {
+	return &arrayConn{fakeConn{cols: []string{"count"}, rows: [][]driver.Value{{int64(5)}}}}, nil
+}
+func (arrayConnector) Driver() driver.Driver { return &fakeDriver{} }
+
+func TestFullText_PagedFilterRanksBeforeThePageSort(t *testing.T) {
+	m := FilterMapping{
+		"q":    {Search: productIndex, SearchOn: "p", SearchExact: []string{"p.sku"}},
+		"name": {Column: "p.name", Sortable: true},
+	}
+	const where = "SELECT p.id FROM products p WHERE p.active AND ( (p.ftx_products_tsv @@ to_tsquery('simple'::regconfig, $1) OR p.sku = ANY($2)) )"
+	for _, tt := range []struct {
+		name, sortField, order string
+	}{
+		{"relevance first, page sort as tie-breaker", "", "(p.sku = ANY($2)) IS TRUE DESC, ts_rank_cd(p.ftx_products_tsv, to_tsquery('simple'::regconfig, $1)) DESC, id ASC"},
+		{"a chosen sort only", "name", "p.name ASC"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			fs := NewFilters().Add(NewFilter("q", Search, "cafe"))
+			fs.Params.SortField = tt.sortField
+			qp, err := BuildQuery("SELECT p.id FROM products p WHERE p.active", nil, fs, m, postgres.PostgresDialect{})
+			require.NoError(t, err)
+			page, err := NewPageRequestFilter(fs, m)
+			require.NoError(t, err)
+
+			resetRecordedQueries(t)
+			db := sql.OpenDB(arrayConnector{})
+			t.Cleanup(func() { _ = db.Close() })
+			conn := connection.NewRaw(db, pgConnDriver{}, connection.WithFullTextPolicy(fts.Trust))
+			_, err = FindWithFilter[scalarItem](context.Background(), qp).WithConnection(conn).WithPage(page).PagedList()
+			require.NoError(t, err)
+			assert.Equal(t, []string{
+				"SELECT COUNT(*) FROM (" + where + ") tb",
+				where + " ORDER BY " + tt.order + " LIMIT 15 OFFSET 0",
+			}, recorded(t))
+		})
+	}
+}
+
+func TestCacheKey_IncludesTheQueryOrder(t *testing.T) {
+	db := setupGlobal(t, "ok")
+	key := func(order ...string) string {
+		qp := &QueryParam{Query: "SELECT id FROM t WHERE x = $1", Params: []any{1}, Order: order}
+		return mustKey(t, FindWithFilter[scalarItem](context.Background(), qp).WithPage(NewPageRequest(0, 10, nil)), db, "page")
+	}
+	assert.NotEqual(t, key(), key("x DESC"))
 }

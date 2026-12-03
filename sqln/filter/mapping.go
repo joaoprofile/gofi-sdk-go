@@ -4,6 +4,8 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strings"
+	"unicode"
 
 	"github.com/joaoprofile/gofi-sdk-go/sqln/criteria"
 	"github.com/joaoprofile/gofi-sdk-go/sqln/driver"
@@ -32,11 +34,17 @@ type Field struct {
 	// Search maps the name to a full-text index, the only way the SEARCH
 	// condition is accepted. Column may stay empty for a search-only name.
 	Search *fts.Index `json:"-"`
-	// SearchMode reads the value; fts.Websearch by default.
+	// SearchMode reads the value; fts.Websearch by default, fts.Auto for a
+	// search box that reads operators only when the text uses them.
 	SearchMode fts.Mode `json:"-"`
 	// SearchOn is the alias of the index's table in the base query; empty
 	// leaves the indexed columns unqualified.
 	SearchOn string `json:"-"`
+	// SearchExact lists column references also compared by equality with a
+	// single-word value, as typed, upper-cased and lower-cased, so a code the
+	// full-text parser splits is still found (criteria.MatchOrEqual). An
+	// equality hit ranks first when the rows are ordered by relevance.
+	SearchExact []string `json:"-"`
 
 	// UI metadata, passed through untouched.
 	Label      string `json:"label,omitempty"`
@@ -70,7 +78,8 @@ func Allow(columns ...string) Mapping {
 // values. Any filter outside m, or otherwise invalid, rejects the whole set.
 // A nil dialect uses the active global connection. Requests above the
 // bounds (DefaultMaxFilters, DefaultMaxInValues, DefaultMaxLikeLength, or
-// opts) are rejected with ErrInvalidFilter.
+// opts) are rejected with ErrInvalidFilter. With a SEARCH condition and no
+// sort field (or Relevance), Order ranks the rows by the first one.
 func Build(base string, args []any, filters *Filters, m Mapping, dialect FilterDialect, opts ...Option) (*QueryParam, error) {
 	if dialect == nil {
 		dialect = activeDialect()
@@ -100,11 +109,15 @@ func Build(base string, args []any, filters *Filters, m Mapping, dialect FilterD
 		return nil, err
 	}
 
-	clause, params, err := criteria.BuildClauseAfter(args, predicates, dialect)
+	clause, params, order, err := criteria.BuildClauseRanked(args, predicates, dialect)
 	if err != nil {
 		return nil, fmt.Errorf("%w: %w", ErrInvalidFilter, err)
 	}
-	return &QueryParam{Query: base + " AND ( " + clause + " )", Params: params, Indexes: criteria.TextIndexes(predicates)}, nil
+	qp := &QueryParam{Query: base + " AND ( " + clause + " )", Params: params, Indexes: criteria.TextIndexes(predicates)}
+	if m.byRelevance(filters.Params) {
+		qp.Order = order
+	}
+	return qp, nil
 }
 
 // checkedPredicate enforces lim on a condition filter, then resolves it.
@@ -155,7 +168,8 @@ func (m Mapping) predicate(f *Filter) (criteria.Predicate, error) {
 	return p, nil
 }
 
-// searchPredicate matches the value on the field's full-text index.
+// searchPredicate matches the value on the field's full-text index and, for
+// a single word, by equality on the SearchExact columns.
 func (field Field) searchPredicate(f *Filter) (criteria.Predicate, error) {
 	if field.Search == nil {
 		return criteria.Predicate{}, fmt.Errorf("field %q has no full-text index", f.Field)
@@ -164,16 +178,68 @@ func (field Field) searchPredicate(f *Filter) (criteria.Predicate, error) {
 	if !ok {
 		return criteria.Predicate{}, fmt.Errorf("field %q: SEARCH requires a string", f.Field)
 	}
-	return criteria.Match(field.Search.Search(term).Mode(field.SearchMode).On(field.SearchOn)), nil
+	for _, c := range field.SearchExact {
+		if !driver.IsIdentifier(c) {
+			return criteria.Predicate{}, fmt.Errorf("mapping for %q has an invalid exact column %q", f.Field, c)
+		}
+	}
+	s := field.Search.Search(term).Mode(field.SearchMode).On(field.SearchOn)
+	if len(field.SearchExact) > 0 {
+		return criteria.MatchOrEqual(s, field.SearchExact, exactValues(term)), nil
+	}
+	return criteria.Match(s), nil
 }
 
-// SortColumn resolves a sort field through the mapping; an empty field
-// returns "" (the caller's default applies).
+// exactValues are the spellings of a single-word search compared by
+// equality: as typed, upper-cased and lower-cased; nil for several words.
+func exactValues(term string) []string {
+	w := strings.TrimSpace(term)
+	if w == "" || strings.ContainsFunc(w, unicode.IsSpace) {
+		return nil
+	}
+	values := []string{w}
+	for _, v := range []string{strings.ToUpper(w), strings.ToLower(w)} {
+		if !slices.Contains(values, v) {
+			values = append(values, v)
+		}
+	}
+	return values
+}
+
+// Relevance is the sort field that orders a search by relevance, as an
+// empty one does (see QueryParam.Order), unless the mapping has that name.
+const Relevance = "relevance"
+
+// byRelevance reports whether the request leaves the order to the search.
+func (m Mapping) byRelevance(p *FilterParams) bool {
+	if p == nil || p.SortField == "" {
+		return true
+	}
+	_, mapped := m[Relevance]
+	return p.SortField == Relevance && !mapped
+}
+
+// searchable reports whether a name of m is mapped to a full-text index.
+func (m Mapping) searchable() bool {
+	for _, f := range m {
+		if f.Search != nil {
+			return true
+		}
+	}
+	return false
+}
+
+// SortColumn resolves a sort field through the mapping; an empty field, or
+// Relevance on a mapping with a search field, returns "" (the caller's
+// default applies, behind the relevance order Build returns).
 func (m Mapping) SortColumn(field string) (string, error) {
 	if field == "" {
 		return "", nil
 	}
 	f, ok := m[field]
+	if !ok && field == Relevance && m.searchable() {
+		return "", nil
+	}
 	if !ok || !f.Sortable {
 		return "", fmt.Errorf("%w: "+errMsgInvalidSortingField, ErrInvalidFilter, field)
 	}

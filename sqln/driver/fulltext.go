@@ -70,6 +70,9 @@ type TextIndex struct {
 	MinTokenSize int    // MySQL: innodb_ft_min_token_size the index was built with
 	Concurrently bool   // build without blocking writes (PostgreSQL)
 	Suggest      bool   // keep a lexicon of the indexed words for spelling suggestions
+	// PrefixLexemes: the document also holds the unstemmed words, which
+	// prefix terms match (PostgreSQL); set only for a stemming language.
+	PrefixLexemes bool
 }
 
 // LexiconTable is the table of the indexed words of idx (Suggest), next to
@@ -106,6 +109,10 @@ type TextTerm struct {
 	Words  []string // lower-case letters and digits only
 	Prefix bool     // matches words starting with the (single) word
 	Negate bool     // excludes rows containing the term
+	// Whole, on a Prefix term, also matches the whole word by its stem. Only
+	// a dialect matching prefixes on unstemmed words renders it apart
+	// (PostgreSQL with PrefixLexemes); elsewhere the prefix already does.
+	Whole bool
 	// Near, for two words, matches them at most Near positions apart, in
 	// either order, instead of as an exact phrase.
 	Near int

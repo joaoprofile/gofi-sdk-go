@@ -46,6 +46,12 @@ func TestSearchValue(t *testing.T) {
 		{"phrase mode", "maquina de cafe", fts.Phrase, "'maquina' <-> 'de' <-> 'cafe'", `+"maquina de cafe"`},
 		{"operators are stripped", `cafe' & !x:* | (y) <-> z\ *+@~<>`, fts.Websearch,
 			"'cafe' & 'x' & 'y' & 'z'", "+cafe"},
+		{"auto: words are prefixes", "camis azu", fts.Auto, "'camis':* & 'azu':*", "+camis* +azu*"},
+		{"auto: one-character words dropped", "a camis", fts.Auto, "'camis':*", "+camis*"},
+		{"auto: quotes read a phrase", `"camiseta polo"`, fts.Auto, "'camiseta' <-> 'polo'", `+"camiseta polo"`},
+		{"auto: -word excludes", "camiseta -infantil", fts.Auto, "'camiseta' & !'infantil'", "+camiseta -infantil"},
+		{"auto: OR separates alternatives", "polo OR regata", fts.Auto, "( 'polo' ) | ( 'regata' )", "(+polo) (+regata)"},
+		{"auto: a hyphen inside a word is no operator", "e-mail x", fts.Auto, "'mail':*", "+mail*"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -64,6 +70,10 @@ func TestSearchEmptyAndBounds(t *testing.T) {
 	for _, term := range []string{"", "   ", "!!! ---", "-cafe", `-"de vidro"`, "OR", `""`} {
 		_, err := products.Search(term).Value(postgres.PostgresDialect{})
 		assert.ErrorIs(t, err, fts.ErrEmptySearch, "%q", term)
+	}
+	for _, term := range []string{"a", "a b 1", "-cafe"} {
+		_, err := products.Search(term).Mode(fts.Auto).Value(postgres.PostgresDialect{})
+		assert.ErrorIs(t, err, fts.ErrEmptySearch, "auto %q", term)
 	}
 	// Valid for PostgreSQL, but MySQL never indexed any of the words.
 	_, err := products.Search("tv de a").Value(mysql.MySQLDialect{})
@@ -112,10 +122,13 @@ func FuzzSearchValue(f *testing.F) {
 	f.Add(`"cafe coado"~3 notebook -celular`, uint8(0))
 	f.Fuzz(func(t *testing.T, term string, mode uint8) {
 		idx := products
-		if mode&8 != 0 {
+		switch {
+		case mode&8 != 0:
 			idx = synonymSearch
+		case mode&16 != 0:
+			idx = prefixProducts
 		}
-		s := idx.Search(term).Mode(fts.Mode(mode % 5))
+		s := idx.Search(term).Mode(fts.Mode(mode % 6))
 		if v, err := s.Value(postgres.PostgresDialect{}); err == nil && !pgRe.MatchString(v) {
 			t.Fatalf("postgres value %q for %q escapes the grammar", v, term)
 		} else if err != nil && !errors.Is(err, fts.ErrEmptySearch) && !errors.Is(err, fts.ErrInvalidSearch) {
@@ -204,4 +217,46 @@ func TestNear(t *testing.T) {
 	assert.Equal(t, "'cafe' <-> 'bem' <-> 'coado'", v, "proximity takes two words; more is a phrase")
 	v, _ = products.Search(`"cafe de"~3`).Value(my)
 	assert.Equal(t, `+"cafe de"`, v, "MySQL cannot measure distance to an unindexed word")
+}
+
+// On a PrefixLexemes index Auto marks the words of WholeWordLength or more
+// to match whole too; Value renders every word as a prefix, as MySQL reads
+// them, and PostgreSQL binds the kinds apart (criteria tests).
+func TestAutoWithPrefixLexemes(t *testing.T) {
+	for _, tt := range []struct{ term, pg, my string }{
+		{"camis", "'camis':*", "+camis*"},
+		{"camisetas azu", "'camisetas':* & 'azu':*", "+camisetas* +azu*"},
+		{"camisetas azul ", "'camisetas':* & 'azul':*", "+camisetas* +azul*"},
+		{"a camis b", "'camis':*", "+camis*"},
+		{`"camiseta polo"`, "'camiseta' <-> 'polo'", `+"camiseta polo"`},
+		{"camiseta -infantil", "'camiseta' & !'infantil'", "+camiseta -infantil"},
+		{"polo OR regata", "( 'polo' ) | ( 'regata' )", "(+polo) (+regata)"},
+	} {
+		s := prefixProducts.Search(tt.term).Mode(fts.Auto)
+		pg, err := s.Value(postgres.PostgresDialect{})
+		require.NoError(t, err, tt.term)
+		assert.Equal(t, tt.pg, pg, tt.term)
+		my, err := s.Value(mysql.MySQLDialect{})
+		require.NoError(t, err, tt.term)
+		assert.Equal(t, tt.my, my, tt.term)
+	}
+
+	whole := func(idx *fts.Index, term string) []bool {
+		q, err := idx.Search(term).Mode(fts.Auto).Query()
+		require.NoError(t, err)
+		var out []bool
+		for _, term := range q[0] {
+			out = append(out, term.Whole)
+		}
+		return out
+	}
+	assert.Equal(t, []bool{true, false, true}, whole(prefixProducts, "camisetas azu bolsas"),
+		"from WholeWordLength characters a word also matches by its stem")
+	assert.Equal(t, []bool{false}, whole(prefixProducts, "tênis"))
+	assert.Equal(t, []bool{false}, whole(products, "camisetas"), "only with PrefixLexemes")
+
+	_, err := prefixProducts.Search("a").Mode(fts.Auto).Value(postgres.PostgresDialect{})
+	assert.ErrorIs(t, err, fts.ErrEmptySearch)
+	_, err = prefixProducts.Search(strings.Repeat("camisa ", fts.MaxTerms+1)).Mode(fts.Auto).Value(postgres.PostgresDialect{})
+	assert.ErrorIs(t, err, fts.ErrInvalidSearch, "one term per word")
 }

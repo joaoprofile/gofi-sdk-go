@@ -163,6 +163,14 @@ type QueryParam struct {
 	// Indexes are the full-text indexes the filters search; sqln's
 	// FindWithFilter checks them before running the query.
 	Indexes []*fts.Index
+	// Order ranks the rows by the first SEARCH condition when the request
+	// sorts by Relevance or by nothing: ORDER BY expressions, each with its
+	// direction, rendered by the SDK (trusted SQL). They reuse placeholders
+	// of Params and bind nothing, so a count query built from the same
+	// filters keeps the same parameters. sqln's paged queries put them in
+	// front of the page's sort. Empty on dialects with positional
+	// placeholders (MySQL), where the rows keep the page's sort.
+	Order []string
 }
 
 // Predicate Conversion

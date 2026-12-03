@@ -1,6 +1,7 @@
 package criteria_test
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -176,4 +177,105 @@ func TestSelectHighlight_MySQLWholeWords(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, `(?<![\p{L}\p{N}\p{M}])(?:[cçćč][aàáâãäåā]f[eèéêëēė](?![\p{L}\p{N}\p{M}]))`, params[0],
 		"negated terms and stopwords are not marked, as they do not match")
+}
+
+var typedSearch = fts.MustIndex("products", fts.Spec{
+	Name:          "ftx_products_typed",
+	Columns:       []fts.Column{{Name: "name", Weight: fts.A}, {Name: "sku"}},
+	Language:      fts.Portuguese,
+	Unaccent:      true,
+	PrefixLexemes: true,
+})
+
+// A PrefixLexemes index matches prefixes on the unstemmed words and whole
+// words on the stems, in one predicate; Auto's long words match either way.
+// The relevance reads the same query.
+func TestMatch_PostgresPrefixLexemes(t *testing.T) {
+	const (
+		doc    = "p.ftx_products_typed_tsv @@ "
+		stem   = "to_tsquery('gofi_portuguese_unaccent'::regconfig, "
+		prefix = "to_tsquery('gofi_portuguese_prefix_unaccent'::regconfig, "
+	)
+	tests := []struct {
+		term   string
+		mode   fts.Mode
+		clause string
+		params []any
+	}{
+		{"camis", fts.Auto, doc + prefix + "$1)", []any{"'camis':*"}},
+		{"camis azu", fts.Auto, doc + prefix + "$1)", []any{"'camis':* & 'azu':*"}},
+		{"camisetas", fts.Auto, doc + "(" + stem + "$1) || " + prefix + "$2))", []any{"'camisetas'", "'camisetas':*"}},
+		{"camisetas azu", fts.Auto, doc + "((" + stem + "$1) || " + prefix + "$2)) && " + prefix + "$3))",
+			[]any{"'camisetas'", "'camisetas':*", "'azu':*"}},
+		{"bolsas couro camisetas", fts.Auto,
+			doc + "((" + stem + "$1) || " + prefix + "$2)) && (" + stem + "$3) || " + prefix + "$4)) && " + prefix + "$5))",
+			[]any{"'bolsas'", "'bolsas':*", "'camisetas'", "'camisetas':*", "'couro':*"}},
+		{"camisetas azu", fts.Prefix, doc + prefix + "$1)", []any{"'camisetas':* & 'azu':*"}},
+		{"camisetas OR regata", fts.Auto, doc + stem + "$1)", []any{"( 'camisetas' ) | ( 'regata' )"}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.term, func(t *testing.T) {
+			s := typedSearch.Search(tt.term).Mode(tt.mode).On("p")
+			clause, params, err := criteria.BuildClause([]criteria.Predicate{criteria.Match(s)}, postgres.PostgresDialect{})
+			require.NoError(t, err)
+			assert.Equal(t, tt.clause, clause)
+			assert.Equal(t, tt.params, params)
+		})
+	}
+
+	s := typedSearch.Search("camisetas azu").Mode(fts.Auto)
+	sql, params, err := criteria.From("products", "p").Select("p.id").Where(criteria.Match(s)).
+		OrderBy(criteria.ByRelevance(s)).Build(postgres.PostgresDialect{})
+	require.NoError(t, err)
+	assert.Equal(t, "SELECT p.id FROM products p WHERE "+doc+"(("+stem+"$1) || "+prefix+"$2)) && "+prefix+"$3))"+
+		" ORDER BY ts_rank_cd(p.ftx_products_typed_tsv, (("+stem+"$4) || "+prefix+"$5)) && "+prefix+"$6))) DESC", sql)
+	assert.Equal(t, []any{"'camisetas'", "'camisetas':*", "'azu':*", "'camisetas'", "'camisetas':*", "'azu':*"}, params)
+
+	// MySQL has no stemming: a prefix already matches the whole word.
+	sql, params, err = criteria.From("products", "p").Where(criteria.Match(s)).Build(mysql.MySQLDialect{})
+	require.NoError(t, err)
+	assert.Equal(t, "SELECT * FROM products p WHERE MATCH(p.name, p.sku) AGAINST (? IN BOOLEAN MODE)", sql)
+	assert.Equal(t, []any{"+camisetas* +azu*"}, params)
+}
+
+// The rank order of BuildClauseRanked reuses every placeholder of the match.
+func TestBuildClauseRanked_PrefixLexemes(t *testing.T) {
+	const match = "((to_tsquery('gofi_portuguese_unaccent'::regconfig, $2) || " +
+		"to_tsquery('gofi_portuguese_prefix_unaccent'::regconfig, $3)) && " +
+		"to_tsquery('gofi_portuguese_prefix_unaccent'::regconfig, $4))"
+	s := typedSearch.Search("camisetas azu").Mode(fts.Auto).On("p")
+	clause, params, order, err := criteria.BuildClauseRanked([]any{"t-1"},
+		[]criteria.Predicate{criteria.MatchOrEqual(s, []string{"p.sku"}, nil)}, postgres.PostgresDialect{})
+	require.NoError(t, err)
+	assert.Equal(t, "p.ftx_products_typed_tsv @@ "+match, clause)
+	assert.Equal(t, []any{"t-1", "'camisetas'", "'camisetas':*", "'azu':*"}, params)
+	assert.Equal(t, []string{"ts_rank_cd(p.ftx_products_typed_tsv, " + match + ") DESC"}, order)
+}
+
+func TestMatchOrEqual(t *testing.T) {
+	s := productSearch.Search("AB-12").On("p")
+	pg := postgres.PostgresDialect{}
+	clause, params, order, err := criteria.BuildClauseRanked(nil,
+		[]criteria.Predicate{criteria.MatchOrEqual(s, []string{"p.sku", "p.ean"}, []string{"AB-12", "ab-12"})}, pg)
+	require.NoError(t, err)
+	assert.Equal(t, "(p.ftx_products_search_tsv @@ "+pgQuery+"$1) OR p.sku = ANY($2) OR p.ean = ANY($2))", clause)
+	assert.Equal(t, []any{"'ab' & '12'", []string{"AB-12", "ab-12"}}, params)
+	assert.Equal(t, []string{
+		"(p.sku = ANY($2) OR p.ean = ANY($2)) IS TRUE DESC",
+		"ts_rank_cd(p.ftx_products_search_tsv, " + pgQuery + "$1)) DESC",
+	}, order)
+
+	// Nothing searchable: the equality alone.
+	clause, params, err = criteria.BuildClause([]criteria.Predicate{criteria.MatchOrEqual(productSearch.Search("!!").On("p"), []string{"p.sku"}, []string{"!!"})}, pg)
+	require.NoError(t, err)
+	assert.Equal(t, "p.sku = ANY($1)", clause)
+	assert.Equal(t, []any{[]string{"!!"}}, params)
+
+	// The columns are written into the SQL.
+	_, _, err = criteria.BuildClause([]criteria.Predicate{criteria.MatchOrEqual(s, []string{"p.sku OR 1=1"}, []string{"x"})}, pg)
+	assert.ErrorIs(t, err, criteria.ErrInvalidField)
+
+	// An invalid search still fails.
+	_, _, err = criteria.BuildClause([]criteria.Predicate{criteria.MatchOrEqual(productSearch.Search(strings.Repeat("a", fts.MaxTermLength+1)), []string{"p.sku"}, []string{"x"})}, pg)
+	assert.ErrorIs(t, err, fts.ErrInvalidSearch)
 }

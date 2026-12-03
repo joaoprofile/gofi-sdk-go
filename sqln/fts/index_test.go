@@ -256,3 +256,86 @@ func TestSuggestLexiconDDL(t *testing.T) {
 	_, _, err = fts.Suggest(t.Context(), nil, postgres.PostgresDialect{}, products.Search("x"))
 	assert.ErrorIs(t, err, fts.ErrInvalidIndex)
 }
+
+var prefixProducts = fts.MustIndex("products", fts.Spec{
+	Name:          "ftx_products_prefix",
+	Columns:       []fts.Column{{Name: "name", Weight: fts.A}, {Name: "sku"}},
+	Language:      fts.Portuguese,
+	Unaccent:      true,
+	PrefixLexemes: true,
+})
+
+func TestStatementsPostgresPrefixLexemes(t *testing.T) {
+	pg := postgres.PostgresDialect{}
+	up, down, err := fts.Statements(pg, prefixProducts)
+	require.NoError(t, err)
+	comment, err := prefixProducts.Comment(pg)
+	require.NoError(t, err)
+	doc := "setweight(to_tsvector('gofi_portuguese_unaccent'::regconfig, coalesce(name, '')), 'A') || " +
+		"to_tsvector('gofi_portuguese_unaccent'::regconfig, coalesce(sku, '')) || " +
+		"setweight(to_tsvector('gofi_portuguese_prefix_unaccent'::regconfig, coalesce(name, '')), 'A') || " +
+		"to_tsvector('gofi_portuguese_prefix_unaccent'::regconfig, coalesce(sku, ''))"
+	assert.Equal(t, []string{
+		"CREATE EXTENSION IF NOT EXISTS unaccent",
+		"DO $$\nBEGIN\n" +
+			"  IF NOT EXISTS (SELECT 1 FROM pg_ts_config WHERE cfgname = 'gofi_portuguese_unaccent') THEN\n" +
+			"    CREATE TEXT SEARCH CONFIGURATION gofi_portuguese_unaccent (COPY = portuguese);\n" +
+			"    ALTER TEXT SEARCH CONFIGURATION gofi_portuguese_unaccent ALTER MAPPING FOR hword, hword_part, word WITH unaccent, portuguese_stem;\n" +
+			"  END IF;\nEND $$",
+		"DO $$\nBEGIN\n" +
+			"  IF NOT EXISTS (SELECT 1 FROM pg_ts_dict WHERE dictname = 'gofi_portuguese_prefix_dict') THEN\n" +
+			"    CREATE TEXT SEARCH DICTIONARY gofi_portuguese_prefix_dict (TEMPLATE = simple, STOPWORDS = portuguese);\n" +
+			"  END IF;\n" +
+			"  IF NOT EXISTS (SELECT 1 FROM pg_ts_config WHERE cfgname = 'gofi_portuguese_prefix_unaccent') THEN\n" +
+			"    CREATE TEXT SEARCH CONFIGURATION gofi_portuguese_prefix_unaccent (COPY = portuguese);\n" +
+			"    ALTER TEXT SEARCH CONFIGURATION gofi_portuguese_prefix_unaccent ALTER MAPPING FOR asciiword, word, numword, " +
+			"asciihword, hword, numhword, hword_asciipart, hword_part, hword_numpart WITH unaccent, gofi_portuguese_prefix_dict;\n" +
+			"  END IF;\nEND $$",
+		"ALTER TABLE products ADD COLUMN ftx_products_prefix_tsv tsvector GENERATED ALWAYS AS (" + doc + ") STORED",
+		"CREATE INDEX ftx_products_prefix ON products USING GIN (ftx_products_prefix_tsv)",
+		"COMMENT ON INDEX ftx_products_prefix IS '" + comment + "'",
+	}, up)
+	assert.Equal(t, []string{
+		"DROP INDEX IF EXISTS ftx_products_prefix",
+		"ALTER TABLE products DROP COLUMN IF EXISTS ftx_products_prefix_tsv",
+	}, down, "the configurations are shared: down keeps them")
+
+	// Without Unaccent the configuration reads accents as written; a
+	// language without a stopword file gets a dictionary without one.
+	plain := mustNew(t, "items", fts.Spec{Name: "ftx_items", Columns: []fts.Column{{Name: "title"}},
+		Language: "basque", Strategy: fts.ExpressionIndex, PrefixLexemes: true})
+	up, _, err = fts.Statements(pg, plain)
+	require.NoError(t, err)
+	assert.Equal(t, "DO $$\nBEGIN\n"+
+		"  IF NOT EXISTS (SELECT 1 FROM pg_ts_dict WHERE dictname = 'gofi_basque_prefix_dict') THEN\n"+
+		"    CREATE TEXT SEARCH DICTIONARY gofi_basque_prefix_dict (TEMPLATE = simple);\n"+
+		"  END IF;\n"+
+		"  IF NOT EXISTS (SELECT 1 FROM pg_ts_config WHERE cfgname = 'gofi_basque_prefix') THEN\n"+
+		"    CREATE TEXT SEARCH CONFIGURATION gofi_basque_prefix (COPY = basque);\n"+
+		"    ALTER TEXT SEARCH CONFIGURATION gofi_basque_prefix ALTER MAPPING FOR asciiword, word, numword, "+
+		"asciihword, hword, numhword, hword_asciipart, hword_part, hword_numpart WITH gofi_basque_prefix_dict;\n"+
+		"  END IF;\nEND $$", up[0])
+	assert.Equal(t, "CREATE INDEX ftx_items ON items USING GIN ((to_tsvector('basque'::regconfig, coalesce(title, '')) || "+
+		"to_tsvector('gofi_basque_prefix'::regconfig, coalesce(title, ''))))", up[1])
+}
+
+func TestPrefixLexemesComment(t *testing.T) {
+	spec := fts.Spec{Name: "ftx_p", Columns: []fts.Column{{Name: "name"}}, Language: fts.Portuguese}
+	withPrefix := spec
+	withPrefix.PrefixLexemes = true
+	pg, my := postgres.PostgresDialect{}, mysql.MySQLDialect{}
+
+	c1, _ := mustNew(t, "products", spec).Comment(pg)
+	c2, _ := mustNew(t, "products", withPrefix).Comment(pg)
+	assert.NotEqual(t, c1, c2, "the prefix configuration and the document are in the hash")
+
+	m1, _ := mustNew(t, "products", spec).Comment(my)
+	m2, _ := mustNew(t, "products", withPrefix).Comment(my)
+	assert.Equal(t, m1, m2, "a no-op on MySQL: no migration needed")
+
+	spec.Language, withPrefix.Language = fts.Simple, fts.Simple
+	assert.False(t, mustNew(t, "products", withPrefix).Definition().PrefixLexemes, "simple does not stem")
+	s1, _ := mustNew(t, "products", spec).Comment(pg)
+	s2, _ := mustNew(t, "products", withPrefix).Comment(pg)
+	assert.Equal(t, s1, s2)
+}

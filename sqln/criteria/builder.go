@@ -17,6 +17,7 @@ type builder struct {
 	sb      *strings.Builder
 	err     error               // first invalid field or value; the SQL is discarded when set
 	tables  map[string][]string // table → qualifiers in the query, for Match
+	ranking *textRanking        // the first Match written, for BuildClauseRanked
 }
 
 // ErrInvalidField is returned by Build when a predicate or order field is not
@@ -86,7 +87,7 @@ func (b *builder) writePredicate(p Predicate) {
 
 	// Full-text match on an fts.Index.
 	case driver.Search:
-		b.write(b.textExpr(p.search, textMatch, ""))
+		b.writeMatch(p)
 
 	// Array overlap — the whole slice binds as one array parameter.
 	case driver.Overlaps:

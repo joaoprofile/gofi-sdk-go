@@ -2,6 +2,7 @@ package fts
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 	"unicode"
 	"unicode/utf8"
@@ -26,7 +27,22 @@ const (
 	Prefix
 	// Phrase: the words must appear together, in order.
 	Phrase
+	// Auto reads the text as Websearch when it uses an operator: a "quote",
+	// a word starting with '-' or the upper-case word OR. Otherwise every
+	// word must match as a prefix (Prefix), words of one character dropped,
+	// since a one-letter prefix matches most of the index; nothing left is
+	// ErrEmptySearch. On an index with Spec.PrefixLexemes the prefixes match
+	// the words as written, and a word of WholeWordLength characters or more
+	// also matches whole, by its stem: "camis" finds "camisetas" but not
+	// "cama" (stem 'cam'), and "camisetas" finds "camiseta".
+	Auto
 )
+
+// WholeWordLength is the length, in characters, from which Auto also
+// matches a word whole, by its stem, on an index with Spec.PrefixLexemes: a
+// shorter word is more often a fragment, and stemming one cuts it to the
+// stem of other words.
+const WholeWordLength = 6
 
 // Bounds of a search string.
 const (
@@ -79,7 +95,7 @@ func (s Search) Query() (driver.TextQuery, error) {
 	if n := utf8.RuneCountInString(s.term); n > MaxTermLength {
 		return nil, fmt.Errorf("%w: %d characters exceed %d", ErrInvalidSearch, n, MaxTermLength)
 	}
-	q := parse(s.term, s.mode)
+	q := parse(s.term, s.mode, s.index.def.PrefixLexemes)
 	n := 0
 	for _, g := range q {
 		n += len(g)
@@ -94,7 +110,9 @@ func (s Search) Query() (driver.TextQuery, error) {
 	return q, nil
 }
 
-// Value renders the search string bound to the match and rank expressions of d.
+// Value renders the search string bound to the match and rank expressions
+// of d. On an index with Spec.PrefixLexemes, PostgreSQL binds the prefixes
+// apart from the whole words, so the bound strings differ from it.
 func (s Search) Value(d driver.FilterDialect) (string, error) {
 	fd, ok := d.(driver.FullTextDialect)
 	if !ok {
@@ -111,15 +129,19 @@ func (s Search) Value(d driver.FilterDialect) (string, error) {
 	return v, nil
 }
 
-func parse(term string, mode Mode) driver.TextQuery {
+// parse reads term in mode; typed is Auto on an index with prefix lexemes.
+func parse(term string, mode Mode, typed bool) driver.TextQuery {
 	switch mode {
 	case AllTerms, Prefix:
-		words := splitWords(term)
-		g := make(driver.TextGroup, len(words))
-		for i, w := range words {
-			g[i] = driver.TextTerm{Words: []string{w}, Prefix: mode == Prefix}
+		return allTerms(term, mode == Prefix, 1)
+	case Auto:
+		switch {
+		case usesOperators(term):
+			return parseWebsearch(term)
+		case typed:
+			return typedTerms(term)
 		}
-		return keepPositive(driver.TextQuery{g})
+		return allTerms(term, true, 2)
 	case AnyTerm:
 		var q driver.TextQuery
 		for _, w := range splitWords(term) {
@@ -135,6 +157,46 @@ func parse(term string, mode Mode) driver.TextQuery {
 	default:
 		return parseWebsearch(term)
 	}
+}
+
+// allTerms requires every word of at least minLen characters, as a prefix
+// when prefix is set.
+func allTerms(term string, prefix bool, minLen int) driver.TextQuery {
+	var g driver.TextGroup
+	for _, w := range splitWords(term) {
+		if utf8.RuneCountInString(w) >= minLen {
+			g = append(g, driver.TextTerm{Words: []string{w}, Prefix: prefix})
+		}
+	}
+	return keepPositive(driver.TextQuery{g})
+}
+
+// typedTerms is Auto's prefix reading on an index with prefix lexemes:
+// words of WholeWordLength or more also match whole (see Auto).
+func typedTerms(term string) driver.TextQuery {
+	q := allTerms(term, true, 2)
+	for _, g := range q {
+		for i, t := range g {
+			g[i].Whole = utf8.RuneCountInString(t.Words[0]) >= WholeWordLength
+		}
+	}
+	return q
+}
+
+// usesOperators reports whether term holds the Websearch syntax Auto
+// recognizes: a quote, a word negated with '-' (as parseWebsearch reads it)
+// or the upper-case word OR.
+func usesOperators(term string) bool {
+	if strings.ContainsRune(term, '"') {
+		return true
+	}
+	rs := []rune(term)
+	for i, r := range rs {
+		if r == '-' && (i == 0 || unicode.IsSpace(rs[i-1])) && i+1 < len(rs) && isWordRune(rs[i+1]) {
+			return true
+		}
+	}
+	return slices.Contains(strings.FieldsFunc(term, func(r rune) bool { return !isWordRune(r) }), "OR")
 }
 
 // parseWebsearch reads words, "phrases", "two words"~N, -exclusions and OR.

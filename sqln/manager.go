@@ -6,6 +6,7 @@ import (
 	"errors"
 	"iter"
 	"slices"
+	"strings"
 
 	"github.com/joaoprofile/gofi-sdk-go/sqln/cache"
 	"github.com/joaoprofile/gofi-sdk-go/sqln/connection"
@@ -35,6 +36,7 @@ type manager[T any] struct {
 	cacheScope    string          // mixed into the cache key; see WithCacheScope
 	err           error           // criteria build failure, returned by the execution methods
 	textIndexes   []*fts.Index    // full-text indexes searched; required before running
+	order         []string        // trusted ORDER BY expressions ahead of the page's sort (QueryParam.Order)
 	fromPrimary   bool            // read from the primary and skip the cache; see FromPrimary
 }
 
@@ -44,8 +46,11 @@ func Find[T any](ctx context.Context, query string, params ...any) *manager[T] {
 	return &manager[T]{ctx: ctx, query: query, args: params}
 }
 
+// FindWithFilter runs a query built by BuildQuery. A paged query
+// (WithPage) orders by params.Order, the relevance of a search, before the
+// page's sort.
 func FindWithFilter[T any](ctx context.Context, params *QueryParam) *manager[T] {
-	return &manager[T]{ctx: ctx, query: params.Query, args: params.Params, textIndexes: params.Indexes}
+	return &manager[T]{ctx: ctx, query: params.Query, args: params.Params, textIndexes: params.Indexes, order: params.Order}
 }
 
 func NewCustomQuery[T any](ctx context.Context, query string, params ...any) *manager[T] {
@@ -286,7 +291,7 @@ func (q *manager[T]) fetchPagedList(instance *sql.DB) ([]T, error) {
 	// page=4400 limit=15 asks for offset 66000 and gets 464.
 	sqlQuery := conn.Dialect().BuildPagination(
 		q.query,
-		q.page.GetOrder(),
+		q.pageOrder(),
 		q.page.Limit,
 		uint64(q.page.Page)*uint64(q.page.Limit),
 	)
@@ -301,6 +306,19 @@ func (q *manager[T]) fetchPagedList(instance *sql.DB) ([]T, error) {
 
 	list, err := mapping.GetContentList[T](rows)
 	return list, connection.WrapError("scan", err)
+}
+
+// pageOrder is the query's own order, if any, then the page's sort as the
+// tie-breaker.
+func (q *manager[T]) pageOrder() string {
+	order := q.page.GetOrder()
+	if len(q.order) == 0 {
+		return order
+	}
+	if order == "" {
+		return strings.Join(q.order, ", ")
+	}
+	return strings.Join(q.order, ", ") + ", " + order
 }
 
 func (q *manager[T]) pageTotal(instance *sql.DB) (uint64, error) {

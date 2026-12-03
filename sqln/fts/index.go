@@ -105,6 +105,18 @@ type Spec struct {
 	// ExpressionIndex, since StoredVector rewrites the table anyway. MySQL
 	// cannot: rendering its migration fails.
 	Concurrently bool
+	// PrefixLexemes makes prefix terms (Prefix, and the word being typed in
+	// Auto) match the words as written: PostgreSQL stems a prefix before
+	// matching it, so "camis" becomes 'cam':* and finds "Cama". The document
+	// also holds every column's unstemmed words, with the column's weight,
+	// read by the configuration gofi_<language>_prefix (_unaccent with
+	// Unaccent: the language's stopwords, no stemmer), which the migration
+	// creates and keeps on down. The vector grows to about twice its size;
+	// whole words still match the stems, and with Auto a word of
+	// WholeWordLength characters or more matches whole or as a prefix.
+	// Ignored with Simple, which does not stem. MySQL has no stemming: its
+	// index and queries do not change.
+	PrefixLexemes bool
 }
 
 // Index is a validated full-text index definition. Declare each one once
@@ -187,16 +199,17 @@ func NewIndex(table string, spec Spec) (*Index, error) {
 		return nil, err
 	}
 	return &Index{synonyms: synonyms, def: driver.TextIndex{
-		Name:         spec.Name,
-		Table:        table,
-		Columns:      cols,
-		Language:     string(lang),
-		Unaccent:     spec.Unaccent,
-		Strategy:     spec.Strategy,
-		VectorColumn: vec,
-		MinTokenSize: minToken,
-		Concurrently: spec.Concurrently,
-		Suggest:      spec.Suggest,
+		Name:          spec.Name,
+		Table:         table,
+		Columns:       cols,
+		Language:      string(lang),
+		Unaccent:      spec.Unaccent,
+		Strategy:      spec.Strategy,
+		VectorColumn:  vec,
+		MinTokenSize:  minToken,
+		Concurrently:  spec.Concurrently,
+		Suggest:       spec.Suggest,
+		PrefixLexemes: spec.PrefixLexemes && lang != Simple,
 	}}, nil
 }
 

@@ -16,6 +16,7 @@ import (
 	"github.com/joaoprofile/gofi-sdk-go/sqln/criteria"
 	_ "github.com/joaoprofile/gofi-sdk-go/sqln/driver/mysql"
 	_ "github.com/joaoprofile/gofi-sdk-go/sqln/driver/postgres"
+	"github.com/joaoprofile/gofi-sdk-go/sqln/filter"
 	"github.com/joaoprofile/gofi-sdk-go/sqln/fts"
 	"github.com/joaoprofile/gofi-sdk-go/sqln/migrate"
 	"github.com/joaoprofile/gofi-sdk-go/sqln/pagination"
@@ -351,4 +352,116 @@ func bootScenario(t *testing.T, driver connection.DriverName, dsn, createTable s
 	).WithConnection(conn).List()
 	require.NoError(t, err)
 	assert.Equal(t, []itProduct{{ID: 1}}, rows)
+}
+
+// PrefixLexemes: a prefix matches the words as written, never a stem that
+// is shorter than the typed text ("camis" is stemmed to 'cam', the stem of
+// "Cama"); whole words, and Auto's long words, still match through the stems.
+func TestIntegration_PostgresPrefixLexemes(t *testing.T) {
+	dsn := os.Getenv("GOFI_IT_POSTGRES_DSN")
+	if dsn == "" {
+		t.Skip("GOFI_IT_POSTGRES_DSN not set")
+	}
+	ctx := context.Background()
+	conn, err := connection.NewConnection(connection.Config{Driver: connection.DriverPostgres, DSN: dsn})
+	require.NoError(t, err)
+	t.Cleanup(func() { conn.Close() })
+	db, d := conn.DB(), conn.Dialect()
+	exec := func(stmts ...string) {
+		t.Helper()
+		for _, s := range stmts {
+			_, err := db.ExecContext(ctx, s)
+			require.NoError(t, err, s)
+		}
+	}
+	exec("DROP TABLE IF EXISTS it_fts_typed", `CREATE TABLE it_fts_typed (id bigint PRIMARY KEY, name text, sku text)`)
+	t.Cleanup(func() { _, _ = db.ExecContext(ctx, "DROP TABLE IF EXISTS it_fts_typed") })
+	exec(`INSERT INTO it_fts_typed (id, name, sku) VALUES
+		(1, 'Camisetas Azul', 'CAM-001'),
+		(2, 'Camomila', 'CHA-10'),
+		(3, 'Cama Box', 'AB-12/3'),
+		(4, 'Camiseta Polo', NULL),
+		(5, 'Tênis Esportivo', 'TN-9'),
+		(6, 'Polo Verde', 'CAMIS'),
+		(7, 'Cama Azul', NULL),
+		(8, 'Bolsa Couro', 'BL-1')`)
+
+	idx, err := fts.NewIndex("it_fts_typed", fts.Spec{
+		Name:          "ftx_it_fts_typed",
+		Columns:       []fts.Column{{Name: "name", Weight: fts.A}, {Name: "sku", Weight: fts.A}},
+		Language:      fts.Portuguese,
+		Unaccent:      true,
+		PrefixLexemes: true,
+	})
+	require.NoError(t, err)
+	up, down, err := fts.Statements(d, idx)
+	require.NoError(t, err)
+	exec(up...)
+	require.NoError(t, fts.Check(ctx, db, d, idx))
+
+	search := func(s fts.Search) []int64 {
+		t.Helper()
+		rows, err := sqln.FindFromCriteria[itProduct](ctx,
+			criteria.From("it_fts_typed", "p").Select("p.id").Where(criteria.Match(s)).OrderBy(criteria.Asc("p.id")),
+		).WithConnection(conn).List()
+		require.NoError(t, err)
+		ids := []int64{}
+		for _, r := range rows {
+			ids = append(ids, r.ID)
+		}
+		return ids
+	}
+	for _, tt := range []struct {
+		name, term string
+		mode       fts.Mode
+		want       []int64
+	}{
+		{"a prefix is not stemmed", "camis", fts.Auto, []int64{1, 4, 6}},
+		{"Prefix mode too", "camis", fts.Prefix, []int64{1, 4, 6}},
+		{"a short prefix", "cam", fts.Auto, []int64{1, 2, 3, 4, 6, 7}},
+		{"every word a prefix of the words as written", "camis azu", fts.Auto, []int64{1}},
+		{"a long word also matches its stem: plural finds singular", "camisetas", fts.Auto, []int64{1, 4}},
+		{"whole words match their stems", "camisetas", fts.Websearch, []int64{1, 4}},
+		{"long and short words", "camisetas pol", fts.Auto, []int64{4}},
+		{"plural finds singular", "bolsas", fts.Auto, []int64{8}},
+		{"accents folded", "tenis", fts.Auto, []int64{5}},
+		{"accented prefix", "TÊN", fts.Auto, []int64{5}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Equal(t, tt.want, search(idx.Search(tt.term).Mode(tt.mode)))
+		})
+	}
+
+	// The dynamic filter: an equality hit on the code first, then relevance,
+	// then the page's sort; the count binds the same parameters.
+	m := filter.Mapping{
+		"q":  {Search: idx, SearchOn: "p", SearchMode: fts.Auto, SearchExact: []string{"p.sku"}},
+		"id": {Column: "p.id", Sortable: true},
+	}
+	page := func(sortField, direction string) *sqln.Page[itProduct] {
+		t.Helper()
+		fs := filter.NewFilters().Add(filter.NewFilter("q", filter.Search, "camis"))
+		fs.Params.SortField, fs.Params.SortDirection = sortField, direction
+		qp, err := filter.Build("SELECT p.id FROM it_fts_typed p WHERE 1=1", nil, fs, m, d)
+		require.NoError(t, err)
+		pr, err := sqln.NewPageRequestFilter(fs, m)
+		require.NoError(t, err)
+		p, err := sqln.FindWithFilter[itProduct](ctx, qp).WithConnection(conn).WithPage(pr).PagedList()
+		require.NoError(t, err)
+		return p
+	}
+	for _, sortField := range []string{"", filter.Relevance} {
+		p := page(sortField, "ASC")
+		assert.EqualValues(t, 3, p.TotalElements)
+		assert.Equal(t, []itProduct{{ID: 6}, {ID: 1}, {ID: 4}}, p.Content, "sort field %q", sortField)
+	}
+	assert.Equal(t, []itProduct{{ID: 1}, {ID: 4}, {ID: 6}}, page("id", "ASC").Content, "a chosen sort has no relevance")
+
+	// The combined query reads the index.
+	qp, err := filter.Build("SELECT p.id FROM it_fts_typed p WHERE 1=1", nil,
+		filter.NewFilters().Add(filter.NewFilter("q", filter.Search, "camisetas azu")), m, d)
+	require.NoError(t, err)
+	assert.Contains(t, explain(t, db, connection.DriverPostgres, qp.Query+" ORDER BY "+strings.Join(qp.Order, ", "), qp.Params), "ftx_it_fts_typed")
+
+	exec(down...)
 }

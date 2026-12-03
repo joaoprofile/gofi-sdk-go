@@ -23,6 +23,7 @@ type Predicate struct {
 	raw      bool        // field is a trusted expression, written without validation
 	literal  bool        // LIKE value is literal text matched as a substring
 	search   *fts.Search // non-nil only for Match
+	exact    []string    // MatchOrEqual columns; value holds the values
 	err      error       // invalid constructor input, reported by Build
 }
 
