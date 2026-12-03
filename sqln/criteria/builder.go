@@ -73,6 +73,10 @@ func (b *builder) writePredicate(p Predicate) {
 	// Null / boolean checks — no bound parameter.
 	case driver.IsNull, driver.IsNotNull, driver.IsTrue, driver.IsFalse:
 		b.write(p.field, " ", p.operator)
+	case driver.BareTrue:
+		b.write(p.field)
+	case driver.BareFalse:
+		b.write("NOT ", p.field)
 
 	// Group — wraps inner predicates in parentheses.
 	case driver.Group:

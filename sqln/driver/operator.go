@@ -57,6 +57,15 @@ const (
 	IsFalse = "IS FALSE"
 )
 
+// Bare Boolean Operators — internal sentinels used by the criteria True/False predicates.
+// Never emitted verbatim: the builder writes the column alone (True) or negated (False),
+// the only boolean form the planner matches against a partial index such as
+// WHERE active. Kept out of AllowedOperators, so dynamic filters cannot use them.
+const (
+	BareTrue  = "__bare_true__"
+	BareFalse = "__bare_false__"
+)
+
 // Group Operator — internal sentinel used by Group predicate.
 // Never emitted verbatim; the builder wraps the inner clause in parentheses.
 const Group = "__group__"

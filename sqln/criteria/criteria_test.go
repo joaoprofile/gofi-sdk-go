@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/joaoprofile/gofi-sdk-go/sqln/criteria"
+	"github.com/joaoprofile/gofi-sdk-go/sqln/driver"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -698,6 +699,51 @@ func TestBuild_Where_IsFalse(t *testing.T) {
 		Build(pg))
 	assert.Equal(t, "SELECT * FROM product p WHERE p.active IS FALSE", sql)
 	assert.Empty(t, params)
+}
+
+func TestBuild_Where_True_WritesBareColumn(t *testing.T) {
+	sql, params := built(t)(criteria.From("product", "p").
+		Where(
+			criteria.Eq("p.company_id", 42),
+			criteria.True("p.managed"),
+		).Build(pg))
+	assert.Equal(t, "SELECT * FROM product p WHERE p.company_id = $1 AND p.managed", sql)
+	assert.Equal(t, []any{42}, params)
+}
+
+func TestBuild_Where_False_WritesNegatedColumn(t *testing.T) {
+	sql, params := built(t)(criteria.From("product", "p").
+		Where(
+			criteria.False("p.managed"),
+			criteria.Eq("p.company_id", 42),
+		).Build(pg))
+	assert.Equal(t, "SELECT * FROM product p WHERE NOT p.managed AND p.company_id = $1", sql)
+	assert.Equal(t, []any{42}, params)
+}
+
+func TestBuild_Where_True_InsideGroup(t *testing.T) {
+	sql, params := built(t)(criteria.From("product", "p").
+		Where(criteria.Group(
+			criteria.True("p.managed"),
+			criteria.Or(),
+			criteria.Eq("p.status", "ENABLED"),
+		)).Build(pg))
+	assert.Equal(t, "SELECT * FROM product p WHERE (p.managed OR p.status = $1)", sql)
+	assert.Equal(t, []any{"ENABLED"}, params)
+}
+
+func TestBuild_Where_True_RejectsNonColumnField(t *testing.T) {
+	_, _, err := criteria.From("product", "p").
+		Where(criteria.True("p.managed; DROP TABLE product")).
+		Build(pg)
+	assert.ErrorIs(t, err, criteria.ErrInvalidField)
+}
+
+func TestBareBooleanOperators_NotAllowedInDynamicFilters(t *testing.T) {
+	_, bareTrue := driver.AllowedOperators[driver.BareTrue]
+	_, bareFalse := driver.AllowedOperators[driver.BareFalse]
+	assert.False(t, bareTrue)
+	assert.False(t, bareFalse)
 }
 
 func TestBuild_Where_IsTrue_DoesNotAdvanceParamIndex(t *testing.T) {

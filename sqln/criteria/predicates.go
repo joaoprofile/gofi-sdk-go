@@ -158,6 +158,19 @@ func IsFalse(field string) Predicate {
 	return Predicate{field: field, operator: driver.IsFalse}
 }
 
+// True produces the bare boolean field (no bound parameter). Unlike IsTrue, the
+// PostgreSQL planner matches it against a partial index declared WHERE field.
+// Same rows as IsTrue in WHERE, ON and HAVING: NULL never passes either.
+func True(field string) Predicate {
+	return Predicate{field: field, operator: driver.BareTrue}
+}
+
+// False produces NOT field (no bound parameter). Unlike IsFalse, the PostgreSQL
+// planner matches it against a partial index declared WHERE NOT field.
+func False(field string) Predicate {
+	return Predicate{field: field, operator: driver.BareFalse}
+}
+
 // Group
 
 // Group wraps one or more predicates in parentheses, producing (pred1 AND/OR pred2 ...).
