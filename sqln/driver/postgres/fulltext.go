@@ -61,10 +61,35 @@ func qualify(qualifier, column string) string {
 // PrefixLexemes the unstemmed words of every column follow the stems.
 func vectorExpr(idx *driver.TextIndex, qualifier string) string {
 	parts := columnVectors(idx, qualifier, regconfig(idx))
+	pieces := regconfig(idx)
 	if idx.PrefixLexemes {
-		parts = append(parts, columnVectors(idx, qualifier, "'"+prefixConfig(idx)+"'::regconfig")...)
+		pieces = "'" + prefixConfig(idx) + "'::regconfig"
+		parts = append(parts, columnVectors(idx, qualifier, pieces)...)
 	}
+	parts = append(parts, codePieceVectors(idx, qualifier, pieces)...)
 	return strings.Join(parts, " || ")
+}
+
+// codePieceVectors holds the pieces of each Code column, read unstemmed
+// when the index has prefix lexemes: punctuation turns into spaces and
+// letters part from digits, so the parser reads VE901-9126 as ve, 901 and
+// 9126 instead of ve901 and -9126. regexp_replace is immutable, as a
+// generated column requires.
+func codePieceVectors(idx *driver.TextIndex, qualifier, config string) []string {
+	var out []string
+	for _, c := range idx.Columns {
+		if !c.Code {
+			continue
+		}
+		pieces := "regexp_replace(regexp_replace(regexp_replace(coalesce(" + qualify(qualifier, c.Name) + ", ''), " +
+			`'[^[:alnum:]]+', ' ', 'g'), '([[:alpha:]])([[:digit:]])', '\1 \2', 'g'), '([[:digit:]])([[:alpha:]])', '\1 \2', 'g')`
+		v := "to_tsvector(" + config + ", " + pieces + ")"
+		if c.Weight != 0 {
+			v = "setweight(" + v + ", '" + string(c.Weight) + "')"
+		}
+		out = append(out, v)
+	}
+	return out
 }
 
 func columnVectors(idx *driver.TextIndex, qualifier, config string) []string {

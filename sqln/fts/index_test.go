@@ -449,3 +449,45 @@ func TestScopeExpressionIndex(t *testing.T) {
 		"to_tsvector('gofi_portuguese_prefix'::regconfig, coalesce(title, ''))));\n", files[1].Up)
 	assert.Equal(t, "COMMENT ON INDEX shop.ftx_items IS '"+c2+"';\n", files[2].Up)
 }
+
+func TestCodeColumns(t *testing.T) {
+	pg := postgres.PostgresDialect{}
+	spec := fts.Spec{
+		Name:          "ftx_products_code",
+		Columns:       []fts.Column{{Name: "sku", Weight: fts.A, Code: true}, {Name: "name", Weight: fts.B}},
+		Language:      fts.Portuguese,
+		Unaccent:      true,
+		PrefixLexemes: true,
+	}
+	idx := mustNew(t, "products", spec)
+	up, _, err := fts.Statements(pg, idx)
+	require.NoError(t, err)
+	pieces := "setweight(to_tsvector('gofi_portuguese_prefix_unaccent'::regconfig, " +
+		"regexp_replace(regexp_replace(regexp_replace(coalesce(sku, ''), '[^[:alnum:]]+', ' ', 'g'), " +
+		`'([[:alpha:]])([[:digit:]])', '\1 \2', 'g'), '([[:digit:]])([[:alpha:]])', '\1 \2', 'g')), 'A')`
+	assert.Contains(t, up, "ALTER TABLE products ADD COLUMN ftx_products_code_tsv tsvector GENERATED ALWAYS AS ("+
+		"setweight(to_tsvector('gofi_portuguese_unaccent'::regconfig, coalesce(sku, '')), 'A') || "+
+		"setweight(to_tsvector('gofi_portuguese_unaccent'::regconfig, coalesce(name, '')), 'B') || "+
+		"setweight(to_tsvector('gofi_portuguese_prefix_unaccent'::regconfig, coalesce(sku, '')), 'A') || "+
+		"setweight(to_tsvector('gofi_portuguese_prefix_unaccent'::regconfig, coalesce(name, '')), 'B') || "+
+		pieces+") STORED", "only the Code column gets its pieces, read unstemmed, with its weight")
+
+	plain := spec
+	plain.Columns = []fts.Column{{Name: "sku", Weight: fts.A}, {Name: "name", Weight: fts.B}}
+	c1, err := idx.Comment(pg)
+	require.NoError(t, err)
+	c2, err := mustNew(t, "products", plain).Comment(pg)
+	require.NoError(t, err)
+	assert.NotEqual(t, c1, c2, "Code is in the hash: an index built without the pieces is outdated")
+
+	stemmed := mustNew(t, "products", fts.Spec{Name: "ftx_items", Columns: []fts.Column{{Name: "code", Code: true}},
+		Strategy: fts.ExpressionIndex})
+	up, _, err = fts.Statements(pg, stemmed)
+	require.NoError(t, err)
+	assert.Contains(t, up[0], "to_tsvector('simple'::regconfig, regexp_replace(", "without prefix lexemes the pieces read the index's configuration")
+
+	_, _, err = fts.Statements(mysql.MySQLDialect{}, idx)
+	assert.ErrorIs(t, err, mysql.ErrCodeColumn, "a FULLTEXT index holds the column as written")
+	_, err = idx.Comment(mysql.MySQLDialect{})
+	assert.ErrorIs(t, err, mysql.ErrCodeColumn)
+}

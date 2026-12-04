@@ -69,6 +69,14 @@ const DefaultMinTokenSize = 3
 type Column struct {
 	Name   string
 	Weight Weight
+	// Code marks an identifier (SKU, product code): besides its words, the
+	// document holds its pieces, split at punctuation and between letters
+	// and digits, so 9126 and 901 find VE901-9126 and 5653939847 finds
+	// MLB5653939847 — the parser reads those as ve901, -9126 and
+	// mlb5653939847, which a search for a later piece never matches.
+	// Searches already split the typed text at punctuation. Changing it
+	// needs a migration. MySQL cannot: rendering its migration fails.
+	Code bool
 }
 
 // Spec describes a full-text index.
@@ -172,7 +180,7 @@ func NewIndex(table string, spec Spec) (*Index, error) {
 		default:
 			return nil, fmt.Errorf("%w: %s: column %q has weight %q, want A-D", ErrInvalidIndex, spec.Name, c.Name, c.Weight)
 		}
-		cols[i] = driver.TextColumn{Name: c.Name, Weight: c.Weight}
+		cols[i] = driver.TextColumn{Name: c.Name, Weight: c.Weight, Code: c.Code}
 	}
 	lang := spec.Language
 	if lang == "" {

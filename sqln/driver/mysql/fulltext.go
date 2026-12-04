@@ -22,6 +22,10 @@ var ErrConcurrentIndex = errors.New("mysql: a FULLTEXT index cannot be added wit
 // index holds only the searched text columns.
 var ErrScopedIndex = errors.New("mysql: a FULLTEXT index cannot include other columns; drop Scope")
 
+// ErrCodeColumn reports a full-text index with a Code column: a FULLTEXT
+// index holds the column as written and cannot index its pieces.
+var ErrCodeColumn = errors.New("mysql: a FULLTEXT index cannot index the pieces of a column; drop Code")
+
 // innodbStopwords is InnoDB's default stopword list
 // (information_schema.INNODB_FT_DEFAULT_STOPWORD). The index never holds
 // them, so a required one would match nothing: searches drop them.
@@ -307,6 +311,11 @@ func (MySQLDialect) TextIndexDDL(idx *driver.TextIndex, comment string) ([]drive
 	}
 	if len(idx.Scope) > 0 {
 		return nil, ErrScopedIndex
+	}
+	for _, c := range idx.Columns {
+		if c.Code {
+			return nil, ErrCodeColumn
+		}
 	}
 	main := "ALTER TABLE " + idx.Table + " ADD FULLTEXT INDEX " + idx.Name + " (" + columnList(idx.Columns) + ")"
 	if comment != "" {

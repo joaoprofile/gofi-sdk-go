@@ -469,6 +469,83 @@ func TestIntegration_PostgresPrefixLexemes(t *testing.T) {
 	exec(down...)
 }
 
+// Code: a later piece of an identifier finds it — the part after a hyphen,
+// the number without its letter prefix, the code as a marketplace link writes
+// it — which the parser alone reads as -9126 or mlb5653939847.
+func TestIntegration_PostgresCodePieces(t *testing.T) {
+	dsn := os.Getenv("GOFI_IT_POSTGRES_DSN")
+	if dsn == "" {
+		t.Skip("GOFI_IT_POSTGRES_DSN not set")
+	}
+	ctx := context.Background()
+	conn, err := connection.NewConnection(connection.Config{Driver: connection.DriverPostgres, DSN: dsn})
+	require.NoError(t, err)
+	t.Cleanup(func() { conn.Close() })
+	db, d := conn.DB(), conn.Dialect()
+	exec := func(stmts ...string) {
+		t.Helper()
+		for _, s := range stmts {
+			_, err := db.ExecContext(ctx, s)
+			require.NoError(t, err, s)
+		}
+	}
+	exec("DROP TABLE IF EXISTS it_fts_code", `CREATE TABLE it_fts_code (id bigint PRIMARY KEY, name text, sku text, code text)`)
+	t.Cleanup(func() { _, _ = db.ExecContext(ctx, "DROP TABLE IF EXISTS it_fts_code") })
+	exec(`INSERT INTO it_fts_code (id, name, sku, code) VALUES
+		(1, 'Tênis Fila', 'VE901-9126', 'MLB5653939847'),
+		(2, 'Camiseta Polo', 'AB.12/34CD', 'MLB8101632484'),
+		(3, 'Kit 9126 peças', 'X1', 'B0C1234567')`)
+
+	idx, err := fts.NewIndex("it_fts_code", fts.Spec{
+		Name: "ftx_it_fts_code",
+		Columns: []fts.Column{
+			{Name: "code", Weight: fts.A, Code: true}, {Name: "sku", Weight: fts.A, Code: true}, {Name: "name", Weight: fts.B},
+		},
+		Language:      fts.Portuguese,
+		Unaccent:      true,
+		PrefixLexemes: true,
+	})
+	require.NoError(t, err)
+	up, down, err := fts.Statements(d, idx)
+	require.NoError(t, err)
+	exec(up...)
+	require.NoError(t, fts.Check(ctx, db, d, idx))
+
+	search := func(term string) []int64 {
+		t.Helper()
+		rows, err := sqln.FindFromCriteria[itProduct](ctx,
+			criteria.From("it_fts_code", "p").Select("p.id").Where(criteria.Match(idx.Search(term).Mode(fts.Auto))).OrderBy(criteria.Asc("p.id")),
+		).WithConnection(conn).List()
+		require.NoError(t, err)
+		ids := []int64{}
+		for _, r := range rows {
+			ids = append(ids, r.ID)
+		}
+		return ids
+	}
+	for _, tt := range []struct {
+		name, term string
+		want       []int64
+	}{
+		{"the part after a hyphen", "9126", []int64{1, 3}},
+		{"a middle piece", "901", []int64{1}},
+		{"the start, as before", "ve9", []int64{1}},
+		{"the whole code", "VE901-9126", []int64{1}},
+		{"the number without its prefix", "5653939847", []int64{1}},
+		{"a prefix of that number", "565393", []int64{1}},
+		{"the code as a link writes it", "MLB-5653939847", []int64{1}},
+		{"the code as stored", "mlb5653939847", []int64{1}},
+		{"letters after digits", "cd", []int64{2}},
+		{"pieces of another code", "ab 34", []int64{2}},
+		{"an ASIN-like code", "1234567", []int64{3}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Equal(t, tt.want, search(tt.term))
+		})
+	}
+	exec(down...)
+}
+
 // Scope: GIN (tenant_id, document) through btree_gin. A search filtered by
 // the tenant reads that tenant's entries in the index; an index built
 // without the scope is outdated for the scoped definition, and back.

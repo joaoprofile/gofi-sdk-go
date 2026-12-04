@@ -41,6 +41,7 @@ func (w TextWeight) Factor() string {
 type TextColumn struct {
 	Name   string
 	Weight TextWeight
+	Code   bool // identifier: the document also holds its pieces (PostgreSQL)
 }
 
 // TextStrategy selects how PostgreSQL materializes the searched document.
