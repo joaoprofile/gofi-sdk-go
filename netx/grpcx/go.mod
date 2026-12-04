@@ -3,9 +3,9 @@ module github.com/joaoprofile/gofi-sdk-go/netx/grpcx
 go 1.26.6
 
 require (
-	github.com/joaoprofile/gofi-sdk-go/base v0.2.22
-	github.com/joaoprofile/gofi-sdk-go/netx v0.2.22
-	github.com/joaoprofile/gofi-sdk-go/obs v0.2.22
+	github.com/joaoprofile/gofi-sdk-go/base v0.2.23
+	github.com/joaoprofile/gofi-sdk-go/netx v0.2.23
+	github.com/joaoprofile/gofi-sdk-go/obs v0.2.23
 	github.com/stretchr/testify v1.12.1
 	go.opentelemetry.io/contrib/instrumentation/google.golang.org/grpc/otelgrpc v0.69.0
 	google.golang.org/genproto/googleapis/rpc v0.0.0-20260928230214-8a89bd6388cc
