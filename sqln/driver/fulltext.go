@@ -73,6 +73,8 @@ type TextIndex struct {
 	// PrefixLexemes: the document also holds the unstemmed words, which
 	// prefix terms match (PostgreSQL); set only for a stemming language.
 	PrefixLexemes bool
+	// Scope: plain columns indexed before the document (PostgreSQL btree_gin).
+	Scope []string
 }
 
 // LexiconTable is the table of the indexed words of idx (Suggest), next to

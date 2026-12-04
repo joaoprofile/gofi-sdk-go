@@ -70,8 +70,11 @@ func fullTextScenario(t *testing.T, driver connection.DriverName, dsn, createTab
 			require.NoError(t, err, s)
 		}
 	}
-	exec("DROP TABLE IF EXISTS it_fts_products", createTable)
-	t.Cleanup(func() { _, _ = db.ExecContext(ctx, "DROP TABLE IF EXISTS it_fts_products") })
+	exec("DROP TABLE IF EXISTS it_fts_products", "DROP TABLE IF EXISTS ftx_it_fts_products_lex", createTable)
+	t.Cleanup(func() {
+		_, _ = db.ExecContext(ctx, "DROP TABLE IF EXISTS it_fts_products")
+		_, _ = db.ExecContext(ctx, "DROP TABLE IF EXISTS ftx_it_fts_products_lex")
+	})
 	exec(`INSERT INTO it_fts_products (id, name, description) VALUES
 		(1, 'Cafeteira Elétrica', 'máquina de café expresso'),
 		(2, 'Notebook Gamer', 'placa de vídeo dedicada'),
@@ -464,4 +467,102 @@ func TestIntegration_PostgresPrefixLexemes(t *testing.T) {
 	assert.Contains(t, explain(t, db, connection.DriverPostgres, qp.Query+" ORDER BY "+strings.Join(qp.Order, ", "), qp.Params), "ftx_it_fts_typed")
 
 	exec(down...)
+}
+
+// Scope: GIN (tenant_id, document) through btree_gin. A search filtered by
+// the tenant reads that tenant's entries in the index; an index built
+// without the scope is outdated for the scoped definition, and back.
+func TestIntegration_PostgresScope(t *testing.T) {
+	dsn := os.Getenv("GOFI_IT_POSTGRES_DSN")
+	if dsn == "" {
+		t.Skip("GOFI_IT_POSTGRES_DSN not set")
+	}
+	ctx := context.Background()
+	conn, err := connection.NewConnection(connection.Config{Driver: connection.DriverPostgres, DSN: dsn})
+	require.NoError(t, err)
+	t.Cleanup(func() { conn.Close() })
+	db, d := conn.DB(), conn.Dialect()
+	exec := func(stmts ...string) {
+		t.Helper()
+		for _, s := range stmts {
+			_, err := db.ExecContext(ctx, s)
+			require.NoError(t, err, s)
+		}
+	}
+	exec("DROP TABLE IF EXISTS it_fts_scoped", `CREATE TABLE it_fts_scoped (id bigint PRIMARY KEY, tenant_id bigint NOT NULL, name text)`)
+	t.Cleanup(func() { _, _ = db.ExecContext(ctx, "DROP TABLE IF EXISTS it_fts_scoped") })
+	exec(`INSERT INTO it_fts_scoped (id, tenant_id, name) VALUES
+		(1, 1, 'Camiseta Azul'),
+		(2, 1, 'Café Expresso'),
+		(3, 2, 'Camiseta Verde'),
+		(4, 2, 'Cama Box'),
+		(5, 1, 'Camisa Polo')`)
+
+	spec := fts.Spec{
+		Name:          "ftx_it_fts_scoped",
+		Columns:       []fts.Column{{Name: "name", Weight: fts.A}},
+		Language:      fts.Portuguese,
+		Unaccent:      true,
+		PrefixLexemes: true,
+		Scope:         []string{"tenant_id"},
+	}
+	idx, err := fts.NewIndex("it_fts_scoped", spec)
+	require.NoError(t, err)
+	spec.Scope = nil
+	unscoped, err := fts.NewIndex("it_fts_scoped", spec)
+	require.NoError(t, err)
+
+	up, down, err := fts.Statements(d, unscoped)
+	require.NoError(t, err)
+	exec(up...)
+	require.NoError(t, fts.Check(ctx, db, d, unscoped))
+	assert.ErrorIs(t, fts.Check(ctx, db, d, idx), fts.ErrIndexOutdated, "an index built without the scope")
+	exec(down...)
+
+	up, down, err = fts.Statements(d, idx)
+	require.NoError(t, err)
+	exec(up...)
+	require.NoError(t, fts.Check(ctx, db, d, idx), "a GIN index of several columns is found")
+	assert.ErrorIs(t, fts.Check(ctx, db, d, unscoped), fts.ErrIndexOutdated)
+
+	byTenant := func(tenant int64, s fts.Search) *criteria.Query {
+		return criteria.From("it_fts_scoped", "p").Select("p.id").
+			Where(criteria.Eq("p.tenant_id", tenant), criteria.Match(s))
+	}
+	search := func(tenant int64, s fts.Search) []int64 {
+		t.Helper()
+		rows, err := sqln.FindFromCriteria[itProduct](ctx, byTenant(tenant, s).OrderBy(criteria.Asc("p.id"))).WithConnection(conn).List()
+		require.NoError(t, err)
+		ids := []int64{}
+		for _, r := range rows {
+			ids = append(ids, r.ID)
+		}
+		return ids
+	}
+	assert.Equal(t, []int64{1, 5}, search(1, idx.Search("cami").Mode(fts.Auto)))
+	assert.Equal(t, []int64{3}, search(2, idx.Search("camis").Mode(fts.Auto)))
+	assert.Equal(t, []int64{2}, search(1, idx.Search("cafe")))
+	assert.Equal(t, []int64{}, search(2, idx.Search("cafe")))
+
+	query, args, err := byTenant(1, idx.Search("camis").Mode(fts.Auto)).Build(d)
+	require.NoError(t, err)
+	plan := explain(t, db, connection.DriverPostgres, query, args)
+	assert.Contains(t, plan, "Bitmap Index Scan on ftx_it_fts_scoped")
+	assert.Regexp(t, `Index Cond: \(\(tenant_id = .+\) AND \(ftx_it_fts_scoped_tsv @@ `, plan, "the tenant and the match are both read from the index")
+
+	exec(down...)
+	assert.ErrorIs(t, fts.Check(ctx, db, d, idx), fts.ErrIndexMissing)
+}
+
+// Scope on an ExpressionIndex built CONCURRENTLY, through the migrations:
+// btree_gin is created in the first file, the index alone in the next one.
+func TestIntegration_PostgresScopeConcurrentMigration(t *testing.T) {
+	dsn := os.Getenv("GOFI_IT_POSTGRES_DSN")
+	if dsn == "" {
+		t.Skip("GOFI_IT_POSTGRES_DSN not set")
+	}
+	bootScenario(t, connection.DriverPostgres, dsn,
+		`CREATE TABLE it_fts_boot (id bigint PRIMARY KEY, tenant_id bigint NOT NULL DEFAULT 1, name text)`,
+		fts.Spec{Name: "ftx_it_fts_boot", Columns: []fts.Column{{Name: "name"}}, Language: fts.Portuguese,
+			Unaccent: true, Strategy: fts.ExpressionIndex, Concurrently: true, Scope: []string{"tenant_id"}})
 }

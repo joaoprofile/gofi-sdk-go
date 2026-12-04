@@ -18,6 +18,10 @@ var _ driver.FullTextDialect = MySQLDialect{}
 // blocking writes, which InnoDB cannot do.
 var ErrConcurrentIndex = errors.New("mysql: a FULLTEXT index cannot be added without blocking writes; schedule the migration or drop Concurrently")
 
+// ErrScopedIndex reports a full-text index with Scope columns: a FULLTEXT
+// index holds only the searched text columns.
+var ErrScopedIndex = errors.New("mysql: a FULLTEXT index cannot include other columns; drop Scope")
+
 // innodbStopwords is InnoDB's default stopword list
 // (information_schema.INNODB_FT_DEFAULT_STOPWORD). The index never holds
 // them, so a required one would match nothing: searches drop them.
@@ -300,6 +304,9 @@ func columnList(cols []driver.TextColumn) string {
 func (MySQLDialect) TextIndexDDL(idx *driver.TextIndex, comment string) ([]driver.TextStep, error) {
 	if idx.Concurrently {
 		return nil, ErrConcurrentIndex
+	}
+	if len(idx.Scope) > 0 {
+		return nil, ErrScopedIndex
 	}
 	main := "ALTER TABLE " + idx.Table + " ADD FULLTEXT INDEX " + idx.Name + " (" + columnList(idx.Columns) + ")"
 	if comment != "" {

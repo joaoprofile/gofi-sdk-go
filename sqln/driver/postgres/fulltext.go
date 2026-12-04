@@ -1,6 +1,7 @@
 package postgres
 
 import (
+	"slices"
 	"strconv"
 	"strings"
 
@@ -278,12 +279,19 @@ func indexName(idx *driver.TextIndex) string {
 	return idx.Name
 }
 
+// indexColumns are the key columns of the GIN index: the Scope columns,
+// through btree_gin, then the document.
+func indexColumns(idx *driver.TextIndex) string {
+	return strings.Join(append(slices.Clone(idx.Scope), document(idx, "")), ", ")
+}
+
 // TextIndexDDL creates, for Unaccent, the extension and a configuration
 // copied from the language whose words pass through unaccent before the
-// stemmer; for PrefixLexemes, the configuration of the unstemmed words. The
-// configurations are shared and kept on down. A Concurrently index is built
-// in an isolated step: CREATE INDEX CONCURRENTLY cannot run inside a
-// transaction block, so its comment follows in a step of its own.
+// stemmer; for PrefixLexemes, the configuration of the unstemmed words; for
+// Scope, the btree_gin extension. The extensions and configurations are
+// shared and kept on down. A Concurrently index is built in an isolated
+// step: CREATE INDEX CONCURRENTLY cannot run inside a transaction block, so
+// its comment follows in a step of its own.
 func (PostgresDialect) TextIndexDDL(idx *driver.TextIndex, comment string) ([]driver.TextStep, error) {
 	var steps []driver.TextStep
 	if idx.Unaccent {
@@ -305,6 +313,9 @@ func (PostgresDialect) TextIndexDDL(idx *driver.TextIndex, comment string) ([]dr
 	if idx.PrefixLexemes {
 		steps = append(steps, driver.TextStep{Up: []string{prefixConfigDDL(idx)}})
 	}
+	if len(idx.Scope) > 0 {
+		steps = append(steps, driver.TextStep{Up: []string{"CREATE EXTENSION IF NOT EXISTS btree_gin"}})
+	}
 	var commentStmt []string
 	if comment != "" {
 		commentStmt = []string{"COMMENT ON INDEX " + indexName(idx) + " IS '" + strings.ReplaceAll(comment, "'", "''") + "'"}
@@ -314,7 +325,7 @@ func (PostgresDialect) TextIndexDDL(idx *driver.TextIndex, comment string) ([]dr
 		steps = append(steps, driver.TextStep{
 			Up: append([]string{
 				"ALTER TABLE " + idx.Table + " ADD COLUMN " + idx.VectorColumn + " tsvector GENERATED ALWAYS AS (" + vectorExpr(idx, "") + ") STORED",
-				"CREATE INDEX " + idx.Name + " ON " + idx.Table + " USING GIN (" + idx.VectorColumn + ")",
+				"CREATE INDEX " + idx.Name + " ON " + idx.Table + " USING GIN (" + indexColumns(idx) + ")",
 			}, commentStmt...),
 			Down: []string{
 				"DROP INDEX IF EXISTS " + indexName(idx),
@@ -323,7 +334,7 @@ func (PostgresDialect) TextIndexDDL(idx *driver.TextIndex, comment string) ([]dr
 		})
 	case idx.Concurrently:
 		steps = append(steps, driver.TextStep{
-			Up:       []string{"CREATE INDEX CONCURRENTLY " + idx.Name + " ON " + idx.Table + " USING GIN ((" + vectorExpr(idx, "") + "))"},
+			Up:       []string{"CREATE INDEX CONCURRENTLY " + idx.Name + " ON " + idx.Table + " USING GIN (" + indexColumns(idx) + ")"},
 			Down:     []string{"DROP INDEX CONCURRENTLY IF EXISTS " + indexName(idx)},
 			Isolated: true,
 		})
@@ -332,7 +343,7 @@ func (PostgresDialect) TextIndexDDL(idx *driver.TextIndex, comment string) ([]dr
 		}
 	default:
 		steps = append(steps, driver.TextStep{
-			Up:   append([]string{"CREATE INDEX " + idx.Name + " ON " + idx.Table + " USING GIN ((" + vectorExpr(idx, "") + "))"}, commentStmt...),
+			Up:   append([]string{"CREATE INDEX " + idx.Name + " ON " + idx.Table + " USING GIN (" + indexColumns(idx) + ")"}, commentStmt...),
 			Down: []string{"DROP INDEX IF EXISTS " + indexName(idx)},
 		})
 	}

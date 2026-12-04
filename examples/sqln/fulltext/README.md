@@ -81,6 +81,7 @@ databases).
 | One search box: operators when typed, else every word a prefix | `.Mode(fts.Auto)` |
 | Prefixes on the words as written, not on their stems (PostgreSQL): `camis` finds "Camisetas", not "Cama"; with `Auto`, a word of `fts.WholeWordLength` (6) characters or more also matches by its stem (`bolsas` finds "Bolsa") | `fts.Spec{PrefixLexemes: true}` |
 | Dynamic filter (`SEARCH`): relevance order, code by equality | `filter.Field{Search, SearchExact}`, `QueryParam.Order`, sort field `relevance` |
+| Multi-tenant table: the index holds the tenant before the document (PostgreSQL) | `fts.Spec{Scope: []string{"tenant_id"}}` |
 | Only stopwords or punctuation | `fts.ErrEmptySearch` → empty page |
 
 ### Did you mean
@@ -96,6 +97,37 @@ if page.TotalElements == 0 {
     }
 }
 ```
+
+### Multi-tenant tables
+
+A GIN index on the document alone serves every tenant: a common word or a
+short prefix matches rows of all of them, and the tenant filter only drops
+them afterwards. `Scope` puts plain columns before the document in the
+index, through the `btree_gin` extension (created by the migration, kept on
+down):
+
+```go
+var productSearch = fts.MustIndex("products", fts.Spec{
+    Name:    "ftx_products_search",
+    Columns: []fts.Column{{Name: "name", Weight: fts.A}},
+    Scope:   []string{"tenant_id"},
+})
+// CREATE EXTENSION IF NOT EXISTS btree_gin;
+// CREATE INDEX ftx_products_search ON products USING GIN (tenant_id, ftx_products_search_tsv);
+```
+
+The search then reads only the entries of the tenant, provided the query
+filters every scope column by equality next to the match:
+
+```go
+criteria.From("products", "p").Select("p.id").
+    Where(criteria.Eq("p.tenant_id", tenantID), criteria.Match(s))
+```
+
+The scope is part of the index comment: an index built without it is
+reported outdated and needs its migration. MySQL cannot: a `FULLTEXT` index
+holds only the searched columns, so rendering its migration fails
+(`mysql.ErrScopedIndex`).
 
 ### Highlighting matches
 
@@ -132,6 +164,7 @@ only changes what is rendered.
 | Did you mean (`Spec.Suggest`) | lexicon + `pg_trgm` | lexicon + `ngram` FULLTEXT; same choice (pg_trgm similarity, in Go) |
 | Stemming | yes | no: `cafés` does not find `café` |
 | Build without blocking writes | `Concurrently: true` (with `ExpressionIndex`) | not possible: the migration refuses it |
+| Tenant in the index (`Spec.Scope`) | `GIN (tenant_id, document)`, `btree_gin` | not possible: the migration refuses it |
 
 Words below `innodb_ft_min_token_size` are dropped from MySQL searches, and
 `DATABASE_MIGRATION=true` works the same: sqln enables `multiStatements` on the

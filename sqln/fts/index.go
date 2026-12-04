@@ -117,6 +117,16 @@ type Spec struct {
 	// Ignored with Simple, which does not stem. MySQL has no stemming: its
 	// index and queries do not change.
 	PrefixLexemes bool
+	// Scope lists plain columns indexed before the document, e.g.
+	// {"tenant_id"}: PostgreSQL builds GIN (tenant_id, document) through the
+	// btree_gin extension, which the migration creates and keeps on down. A
+	// common word or a prefix then reads only the entries of the searched
+	// scope instead of matching rows of every tenant before the filter. The
+	// planner uses the index only when the query filters every scope column
+	// by equality next to the match (WHERE tenant_id = $1 AND <match>).
+	// Changing it needs a migration. MySQL cannot: a FULLTEXT index holds
+	// only the searched columns, so rendering its migration fails.
+	Scope []string
 }
 
 // Index is a validated full-text index definition. Declare each one once
@@ -181,6 +191,18 @@ func NewIndex(table string, spec Spec) (*Index, error) {
 	if !columnRe.MatchString(vec) || seen[strings.ToLower(vec)] {
 		return nil, fmt.Errorf("%w: %s: invalid vector column %q", ErrInvalidIndex, spec.Name, vec)
 	}
+	var scope []string
+	inScope := make(map[string]bool, len(spec.Scope))
+	for _, c := range spec.Scope {
+		if !columnRe.MatchString(c) {
+			return nil, fmt.Errorf("%w: %s: scope column %q is not a plain name", ErrInvalidIndex, spec.Name, c)
+		}
+		if inScope[strings.ToLower(c)] {
+			return nil, fmt.Errorf("%w: %s: scope column %q repeated", ErrInvalidIndex, spec.Name, c)
+		}
+		inScope[strings.ToLower(c)] = true
+		scope = append(scope, c)
+	}
 	if spec.Suggest && len(spec.Name) > 58 {
 		return nil, fmt.Errorf("%w: %s: with Suggest the name is limited to 58 characters", ErrInvalidIndex, spec.Name)
 	}
@@ -210,6 +232,7 @@ func NewIndex(table string, spec Spec) (*Index, error) {
 		Concurrently:  spec.Concurrently,
 		Suggest:       spec.Suggest,
 		PrefixLexemes: spec.PrefixLexemes && lang != Simple,
+		Scope:         scope,
 	}}, nil
 }
 
@@ -238,6 +261,7 @@ func (i *Index) Table() string { return i.def.Table }
 func (i *Index) Definition() *driver.TextIndex {
 	def := i.def
 	def.Columns = append([]driver.TextColumn(nil), i.def.Columns...)
+	def.Scope = append([]string(nil), i.def.Scope...)
 	return &def
 }
 
@@ -257,7 +281,7 @@ func (i *Index) Comment(d driver.Dialect) (string, error) {
 	def.Concurrently = false
 	steps, err := fd.TextIndexDDL(&def, "")
 	if err != nil {
-		return "", err
+		return "", fmt.Errorf("%w: %s: %w", ErrInvalidIndex, i.def.Name, err)
 	}
 	var up []string
 	for _, s := range steps {

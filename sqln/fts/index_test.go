@@ -33,6 +33,9 @@ func TestNewIndexRejects(t *testing.T) {
 		"vector is a column": {"products", fts.Spec{Name: "ftx", Columns: col, VectorColumn: "name"}},
 		"bad strategy":       {"products", fts.Spec{Name: "ftx", Columns: col, Strategy: 9}},
 		"bad token size":     {"products", fts.Spec{Name: "ftx", Columns: col, MinTokenSize: 99}},
+		"expression scope":   {"products", fts.Spec{Name: "ftx", Columns: col, Scope: []string{"lower(tenant_id)"}}},
+		"empty scope column": {"products", fts.Spec{Name: "ftx", Columns: col, Scope: []string{""}}},
+		"repeated scope":     {"products", fts.Spec{Name: "ftx", Columns: col, Scope: []string{"tenant_id", "TENANT_ID"}}},
 	}
 	for name, tt := range tests {
 		_, err := fts.NewIndex(tt.table, tt.spec)
@@ -338,4 +341,111 @@ func TestPrefixLexemesComment(t *testing.T) {
 	s1, _ := mustNew(t, "products", spec).Comment(pg)
 	s2, _ := mustNew(t, "products", withPrefix).Comment(pg)
 	assert.Equal(t, s1, s2)
+}
+
+func TestScope(t *testing.T) {
+	pg := postgres.PostgresDialect{}
+	spec := fts.Spec{
+		Name:          "ftx_product_search",
+		Columns:       []fts.Column{{Name: "sku_marketplace", Weight: fts.A}, {Name: "sku", Weight: fts.A}, {Name: "title", Weight: fts.B}},
+		Language:      fts.Portuguese,
+		Unaccent:      true,
+		PrefixLexemes: true,
+		Scope:         []string{"core_company_id"},
+	}
+	idx := mustNew(t, "product", spec)
+	up, down, err := fts.Statements(pg, idx)
+	require.NoError(t, err)
+	comment, err := idx.Comment(pg)
+	require.NoError(t, err)
+	require.Len(t, up, 7)
+	assert.Equal(t, "CREATE EXTENSION IF NOT EXISTS unaccent", up[0])
+	assert.Contains(t, up[1], "CREATE TEXT SEARCH CONFIGURATION gofi_portuguese_unaccent")
+	assert.Contains(t, up[2], "CREATE TEXT SEARCH CONFIGURATION gofi_portuguese_prefix_unaccent")
+	doc := "setweight(to_tsvector('gofi_portuguese_unaccent'::regconfig, coalesce(sku_marketplace, '')), 'A') || " +
+		"setweight(to_tsvector('gofi_portuguese_unaccent'::regconfig, coalesce(sku, '')), 'A') || " +
+		"setweight(to_tsvector('gofi_portuguese_unaccent'::regconfig, coalesce(title, '')), 'B') || " +
+		"setweight(to_tsvector('gofi_portuguese_prefix_unaccent'::regconfig, coalesce(sku_marketplace, '')), 'A') || " +
+		"setweight(to_tsvector('gofi_portuguese_prefix_unaccent'::regconfig, coalesce(sku, '')), 'A') || " +
+		"setweight(to_tsvector('gofi_portuguese_prefix_unaccent'::regconfig, coalesce(title, '')), 'B')"
+	assert.Equal(t, []string{
+		"CREATE EXTENSION IF NOT EXISTS btree_gin",
+		"ALTER TABLE product ADD COLUMN ftx_product_search_tsv tsvector GENERATED ALWAYS AS (" + doc + ") STORED",
+		"CREATE INDEX ftx_product_search ON product USING GIN (core_company_id, ftx_product_search_tsv)",
+		"COMMENT ON INDEX ftx_product_search IS '" + comment + "'",
+	}, up[3:], "the scope columns come before the document")
+	assert.Equal(t, []string{
+		"DROP INDEX IF EXISTS ftx_product_search",
+		"ALTER TABLE product DROP COLUMN IF EXISTS ftx_product_search_tsv",
+	}, down, "the extension is shared: down keeps it")
+
+	unscoped := spec
+	unscoped.Scope = nil
+	plain := mustNew(t, "product", unscoped)
+	c, err := plain.Comment(pg)
+	require.NoError(t, err)
+	assert.NotEqual(t, comment, c, "the scope is in the hash: an index built without it is outdated")
+	plainUp, _, err := fts.Statements(pg, plain)
+	require.NoError(t, err)
+	assert.NotContains(t, plainUp, "CREATE EXTENSION IF NOT EXISTS btree_gin")
+	assert.Contains(t, plainUp, "CREATE INDEX ftx_product_search ON product USING GIN (ftx_product_search_tsv)")
+
+	reordered := spec
+	reordered.Scope = []string{"core_company_id", "core_account_id"}
+	c2, _ := mustNew(t, "product", reordered).Comment(pg)
+	reordered.Scope = []string{"core_account_id", "core_company_id"}
+	c3, _ := mustNew(t, "product", reordered).Comment(pg)
+	assert.NotEqual(t, c2, c3, "the column order is part of the index")
+
+	def := idx.Definition()
+	def.Scope[0] = "changed"
+	assert.Equal(t, []string{"core_company_id"}, idx.Definition().Scope, "Definition returns a copy")
+
+	_, _, err = fts.Statements(mysql.MySQLDialect{}, idx)
+	assert.ErrorIs(t, err, fts.ErrInvalidIndex)
+	assert.ErrorIs(t, err, mysql.ErrScopedIndex, "a FULLTEXT index holds only the searched columns")
+	_, err = idx.Comment(mysql.MySQLDialect{})
+	assert.ErrorIs(t, err, mysql.ErrScopedIndex)
+	assert.ErrorIs(t, fts.Check(t.Context(), openCatalog(t, &catalog{}), mysql.MySQLDialect{}, idx), mysql.ErrScopedIndex,
+		"the startup check refuses it before reading the catalog")
+}
+
+func TestScopeExpressionIndex(t *testing.T) {
+	pg := postgres.PostgresDialect{}
+	spec := fts.Spec{Name: "ftx_items", Columns: []fts.Column{{Name: "title"}}, Strategy: fts.ExpressionIndex, Scope: []string{"tenant_id", "region"}}
+	idx := mustNew(t, "shop.items", spec)
+	up, down, err := fts.Statements(pg, idx)
+	require.NoError(t, err)
+	comment, err := idx.Comment(pg)
+	require.NoError(t, err)
+	assert.Equal(t, []string{
+		"CREATE EXTENSION IF NOT EXISTS btree_gin",
+		"CREATE INDEX ftx_items ON shop.items USING GIN (tenant_id, region, (to_tsvector('simple'::regconfig, coalesce(title, ''))))",
+		"COMMENT ON INDEX shop.ftx_items IS '" + comment + "'",
+	}, up)
+	assert.Equal(t, []string{"DROP INDEX IF EXISTS shop.ftx_items"}, down)
+
+	spec.Language, spec.PrefixLexemes = fts.Portuguese, true
+	prefixed := mustNew(t, "shop.items", spec)
+	up, _, err = fts.Statements(pg, prefixed)
+	require.NoError(t, err)
+	require.Len(t, up, 4)
+	assert.Contains(t, up[0], "CREATE TEXT SEARCH CONFIGURATION gofi_portuguese_prefix")
+	assert.Equal(t, "CREATE EXTENSION IF NOT EXISTS btree_gin", up[1])
+	assert.Equal(t, "CREATE INDEX ftx_items ON shop.items USING GIN (tenant_id, region, (to_tsvector('portuguese'::regconfig, coalesce(title, '')) || "+
+		"to_tsvector('gofi_portuguese_prefix'::regconfig, coalesce(title, ''))))", up[2])
+
+	spec.Concurrently = true
+	concurrent := mustNew(t, "shop.items", spec)
+	c1, _ := prefixed.Comment(pg)
+	c2, _ := concurrent.Comment(pg)
+	assert.Equal(t, c1, c2)
+	files, err := fts.Migrations(pg, concurrent)
+	require.NoError(t, err)
+	require.Len(t, files, 3, "configuration and extension, then the concurrent index alone, then its comment")
+	assert.Contains(t, files[0].Up, "CREATE EXTENSION IF NOT EXISTS btree_gin;\n")
+	assert.Equal(t, "SELECT 1;\n", files[0].Down, "the shared extension and configuration are kept")
+	assert.Equal(t, "CREATE INDEX CONCURRENTLY ftx_items ON shop.items USING GIN (tenant_id, region, (to_tsvector('portuguese'::regconfig, coalesce(title, '')) || "+
+		"to_tsvector('gofi_portuguese_prefix'::regconfig, coalesce(title, ''))));\n", files[1].Up)
+	assert.Equal(t, "COMMENT ON INDEX shop.ftx_items IS '"+c2+"';\n", files[2].Up)
 }
