@@ -26,3 +26,11 @@ type ArrayDialect interface {
 	// with the array placeholder.
 	ArrayOverlap(field, param string) string
 }
+
+// KeyPaginationDialect is implemented by dialects that page by key in one
+// statement: keyQuery, ordered and cut to the page, picks the keys, and query
+// is read only for the rows whose keyColumn holds one of them, in the same
+// order. keyColumn names a column of query's output.
+type KeyPaginationDialect interface {
+	BuildKeyPagination(query, keyQuery, keyColumn, order string, limit uint16, offset uint64) string
+}

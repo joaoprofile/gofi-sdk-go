@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 	"iter"
 	"slices"
 	"strings"
@@ -11,6 +12,7 @@ import (
 	"github.com/joaoprofile/gofi-sdk-go/sqln/cache"
 	"github.com/joaoprofile/gofi-sdk-go/sqln/connection"
 	"github.com/joaoprofile/gofi-sdk-go/sqln/criteria"
+	"github.com/joaoprofile/gofi-sdk-go/sqln/driver"
 	"github.com/joaoprofile/gofi-sdk-go/sqln/fts"
 	"github.com/joaoprofile/gofi-sdk-go/sqln/mapping"
 	"github.com/joaoprofile/gofi-sdk-go/sqln/pagination"
@@ -32,6 +34,8 @@ type manager[T any] struct {
 	args          []any
 	countQuery    string // optional; when empty the total comes from dialect.BuildCount(query)
 	countArgs     []any
+	keyQuery      string // optional; see WithPageKeys
+	keyColumn     string
 	criteriaQuery *criteria.Query // non-nil when created via FindFromCriteria; built lazily
 	cacheScope    string          // mixed into the cache key; see WithCacheScope
 	err           error           // criteria build failure, returned by the execution methods
@@ -117,6 +121,25 @@ func (q *manager[T]) WithCacheScope(scope string) *manager[T] {
 func (q *manager[T]) WithCountQuery(query string, args ...any) *manager[T] {
 	q.countQuery = query
 	q.countArgs = args
+	return q
+}
+
+// WithPageKeys pages by key: PagedList orders keyQuery and cuts it to the
+// page, then reads the page query only for the rows whose column holds one of
+// those keys, in the same order. The page query's joins and projection run for
+// the page's rows instead of for every row that matches, which pays when many
+// rows match and the order needs nothing the joins bring; an order on a joined
+// column needs the join for every row anyway, so page those as usual.
+//
+// keyQuery projects the key alone, under the same filters and placeholders as
+// the page query, and runs with its arguments: build both from the same
+// Filters. The page's order (QueryParam.Order and the page's sort) must resolve
+// in keyQuery. column is a plain name of the page query's output. Dialects that
+// do not implement driver.KeyPaginationDialect page the page query as usual;
+// the count is not affected.
+func (q *manager[T]) WithPageKeys(column, keyQuery string) *manager[T] {
+	q.keyColumn = column
+	q.keyQuery = keyQuery
 	return q
 }
 
@@ -286,15 +309,7 @@ func (q *manager[T]) fetchUniqueResult(instance *sql.DB) (*T, error) {
 func (q *manager[T]) fetchPagedList(instance *sql.DB) ([]T, error) {
 	conn := q.connection()
 
-	// Widen before multiplying: Page and Limit are both uint16, so the product
-	// wraps past 65535 and the caller silently receives a different page —
-	// page=4400 limit=15 asks for offset 66000 and gets 464.
-	sqlQuery := conn.Dialect().BuildPagination(
-		q.query,
-		q.pageOrder(),
-		q.page.Limit,
-		uint64(q.page.Page)*uint64(q.page.Limit),
-	)
+	sqlQuery := q.pageQuery(conn.Dialect())
 
 	ctx, cancel := q.queryContext()
 	defer cancel()
@@ -306,6 +321,19 @@ func (q *manager[T]) fetchPagedList(instance *sql.DB) ([]T, error) {
 
 	list, err := mapping.GetContentList[T](rows)
 	return list, connection.WrapError("scan", err)
+}
+
+// pageQuery is the page query cut to the page, by key when WithPageKeys was
+// set and the dialect supports it.
+func (q *manager[T]) pageQuery(dialect driver.Dialect) string {
+	// Widen before multiplying: Page and Limit are both uint16, so the product
+	// wraps past 65535 and the caller silently receives a different page —
+	// page=4400 limit=15 asks for offset 66000 and gets 464.
+	offset := uint64(q.page.Page) * uint64(q.page.Limit)
+	if kd, ok := dialect.(driver.KeyPaginationDialect); ok && q.keyQuery != "" {
+		return kd.BuildKeyPagination(q.query, q.keyQuery, q.keyColumn, q.pageOrder(), q.page.Limit, offset)
+	}
+	return dialect.BuildPagination(q.query, q.pageOrder(), q.page.Limit, offset)
 }
 
 // pageOrder is the query's own order, if any, then the page's sort as the
@@ -379,6 +407,9 @@ func (q *manager[T]) validate(instance *sql.DB) error {
 	}
 	if q.query == "" {
 		return errors.New(ErrMsgQueryIsEmpty)
+	}
+	if q.keyQuery != "" && (!driver.IsIdentifier(q.keyColumn) || strings.Contains(q.keyColumn, ".")) {
+		return fmt.Errorf(ErrMsgInvalidPageKey, q.keyColumn)
 	}
 	return q.requireTextIndexes()
 }

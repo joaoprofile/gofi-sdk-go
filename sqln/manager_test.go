@@ -8,6 +8,7 @@ import (
 
 	"github.com/joaoprofile/gofi-sdk-go/sqln/cache"
 	"github.com/joaoprofile/gofi-sdk-go/sqln/connection"
+	"github.com/joaoprofile/gofi-sdk-go/sqln/driver/mysql"
 	"github.com/joaoprofile/gofi-sdk-go/sqln/filter"
 	"github.com/joaoprofile/gofi-sdk-go/sqln/pagination"
 	"github.com/stretchr/testify/assert"
@@ -458,4 +459,45 @@ func TestFetchPagedList_DeepOffset_DoesNotOverflow(t *testing.T) {
 	require.NoError(t, err)
 
 	assert.Equal(t, uint64(66000), paginationOffset(t))
+}
+
+// WithPageKeys — the page is cut on the key query and the page query reads only those keys
+
+func TestPagedList_WithPageKeys_CutsThePageOnTheKeyQuery(t *testing.T) {
+	setupGlobal(t, "count-rows")
+	resetRecordedQueries(t)
+
+	const page = "SELECT id FROM t LEFT JOIN u ON u.t_id = t.id WHERE t.c = ?"
+	const keys = "SELECT t.id FROM t WHERE t.c = ?"
+	m := Find[scalarItem](context.Background(), page, 7).
+		WithPage(pagination.NewPageRequest(3, 20, []pagination.Sort{pagination.NewSort("id", pagination.ASC)})).
+		WithPageKeys("id", keys)
+
+	_, err := m.PagedList()
+	require.NoError(t, err)
+
+	queries := recorded(t)
+	assert.Contains(t, queries, "KEYS(id: "+keys+" ORDER BY id ASC) "+page)
+	assert.Contains(t, queries, "SELECT COUNT(*) FROM ("+page+") t", "the count still wraps the page query")
+	assert.Equal(t, uint64(60), paginationOffset(t))
+}
+
+func TestPageQuery_DialectWithoutKeyPagination_PagesAsUsual(t *testing.T) {
+	m := Find[scalarItem](context.Background(), "SELECT id FROM t").
+		WithPage(pagination.NewPageRequest(1, 10, []pagination.Sort{pagination.NewSort("id", pagination.ASC)})).
+		WithPageKeys("id", "SELECT id FROM t")
+
+	assert.Equal(t, mysql.MySQLDialect{}.BuildPagination("SELECT id FROM t", "id ASC", 10, 10),
+		m.pageQuery(mysql.MySQLDialect{}))
+}
+
+func TestPagedList_WithPageKeys_RejectsAColumnThatIsNotAPlainName(t *testing.T) {
+	for _, column := range []string{"", "t.id", "id; DROP TABLE t", "id)"} {
+		setupGlobal(t, "count-rows")
+		_, err := Find[scalarItem](context.Background(), "SELECT id FROM t").
+			WithPage(pagination.NewPageRequest(0, 10, nil)).
+			WithPageKeys(column, "SELECT id FROM t").
+			PagedList()
+		assert.ErrorContains(t, err, "invalid page key column", column)
+	}
 }

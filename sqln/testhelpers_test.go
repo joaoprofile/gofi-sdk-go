@@ -197,6 +197,10 @@ func (fakeDialect) BuildPagination(q, order string, limit uint16, offset uint64)
 	recordPaginationOffset(offset)
 	return q
 }
+func (fakeDialect) BuildKeyPagination(q, keyQuery, keyColumn, order string, limit uint16, offset uint64) string {
+	recordPaginationOffset(offset)
+	return "KEYS(" + keyColumn + ": " + keyQuery + " ORDER BY " + order + ") " + q
+}
 func (fakeDialect) BuildCount(q string) string {
 	return "SELECT COUNT(*) FROM (" + q + ") t"
 }

@@ -399,6 +399,12 @@ q, err := sqln.BuildQuery("SELECT ... FROM orders o WHERE o.tenant_id = $1", []a
 page, err := sqln.NewPageRequestFilter(filters, mapping)
 list, err := sqln.FindWithFilter[Order](ctx, q).WithPage(page).PagedList()
 
+// Many matches, ordered by relevance or by the main table's own columns: cut the
+// page on a key query (same filters and placeholders, the key alone) and run the
+// joins and projection only for the page's rows (PostgreSQL; others page as usual).
+keys, err := sqln.BuildQuery("SELECT o.id FROM orders o WHERE o.tenant_id = $1", []any{tenantID}, filters, mapping, nil)
+list, err = sqln.FindWithFilter[Order](ctx, q).WithPage(page).WithPageKeys("id", keys.Query).PagedList()
+
 // Stream large results without building a slice.
 for u, err := range sqln.Find[User](ctx, "SELECT id, name FROM users").All() {
     if err != nil { return err }

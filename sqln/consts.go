@@ -44,4 +44,5 @@ const (
 	ErrMsgMigration            string = "an error occurred when validate database migrations: %v"
 	ErrPageIsEmpty             string = "page is empty, please create a pageable query"
 	ErrMsgStmClose             string = "failed to close statement: %v\n"
+	ErrMsgInvalidPageKey       string = "invalid page key column %q: a plain column name of the page query's output"
 )

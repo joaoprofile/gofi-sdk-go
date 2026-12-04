@@ -95,3 +95,27 @@ func TestBuildPagination_DeepOffset_BeyondUint16(t *testing.T) {
 	result := dialect.BuildPagination("SELECT id FROM t", "id ASC", 15, 66000)
 	assert.Equal(t, "SELECT id FROM t ORDER BY id ASC LIMIT 15 OFFSET 66000", result)
 }
+
+// ---------------------------------------------------------------------------
+// BuildKeyPagination
+// ---------------------------------------------------------------------------
+
+func TestBuildKeyPagination_PagesTheKeysAndReadsOnlyThem(t *testing.T) {
+	result := dialect.BuildKeyPagination(
+		"SELECT p.id, p.title, x.v FROM p LEFT JOIN x ON x.p_id = p.id WHERE p.c = $1",
+		"SELECT p.id FROM p LEFT JOIN x ON x.p_id = p.id WHERE p.c = $1",
+		"id", "p.title ASC, id ASC", 20, 40)
+	assert.Equal(t, "WITH sqln_page AS (SELECT ARRAY(SELECT p.id FROM p LEFT JOIN x ON x.p_id = p.id WHERE p.c = $1 ORDER BY p.title ASC, id ASC LIMIT 20 OFFSET 40) AS keys)\n"+
+		"SELECT sqln_rows.* FROM (SELECT p.id, p.title, x.v FROM p LEFT JOIN x ON x.p_id = p.id WHERE p.c = $1) sqln_rows\n"+
+		"WHERE sqln_rows.id = ANY(ARRAY(SELECT unnest(keys) FROM sqln_page))\n"+
+		"ORDER BY array_position((SELECT keys FROM sqln_page), sqln_rows.id)", result)
+}
+
+// Regression: = ANY (subquery) compares the key with each row of the subquery,
+// and the CTE's row is the whole array — Postgres rejects it with
+// "operator does not exist: bigint = bigint[]".
+func TestBuildKeyPagination_FiltersByTheArrayNotBySubqueryRows(t *testing.T) {
+	result := dialect.BuildKeyPagination("SELECT id FROM t", "SELECT id FROM t", "id", "", 10, 0)
+	assert.NotContains(t, result, "ANY((SELECT keys FROM sqln_page))")
+	assert.Contains(t, result, "= ANY(ARRAY(SELECT unnest(keys) FROM sqln_page))")
+}
