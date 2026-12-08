@@ -335,7 +335,11 @@ func (r *Request[T]) executeWithRetries(bodyResult *RequestBodyResult) (*http.Re
 				if resp != nil {
 					statusCode = resp.StatusCode
 				}
-				return nil, r.handleAPIError(resp, statusCode, err.Error())
+				apiErr := r.handleAPIError(resp, statusCode, err.Error())
+				if he, ok := apiErr.(*HttpError); ok {
+					he.cause = err
+				}
+				return nil, apiErr
 			}
 			slog.WarnContext(r.context(), "httpx: retrying after network error",
 				slog.Int("attempt", attempt+1), slog.Int("retries", int(r.Retries)), slog.Any("error", err))

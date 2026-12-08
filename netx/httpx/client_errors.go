@@ -16,7 +16,13 @@ type HttpError struct {
 	// received is then the status of the response it got, 0 when none arrived.
 	exchanged bool
 	received  int
+	// cause is the transport error behind a request that got no response.
+	cause error
 }
+
+// Unwrap exposes the transport error (timeout, refused connection, cancelled
+// context) so callers can tell them apart with errors.As / errors.Is.
+func (e *HttpError) Unwrap() error { return e.cause }
 
 func NewAPIError(status int, message string, err error) *HttpError {
 	if message == "" {

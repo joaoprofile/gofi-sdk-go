@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -92,4 +93,28 @@ func TestStatusOf_ErrorBuiltByTheCallerKeepsItsStatus(t *testing.T) {
 	parsed, err := ParseError(`{"message":"bad","status":422}`)
 	require.NoError(t, err)
 	assert.Equal(t, http.StatusUnprocessableEntity, StatusOf(parsed))
+}
+
+// Callers told a timeout from a refused connection only by matching the error
+// text: the transport error was flattened into a string.
+func TestHttpError_UnwrapsTheTransportError(t *testing.T) {
+	slow := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		time.Sleep(200 * time.Millisecond)
+	}))
+	defer slow.Close()
+	client := newTestClient(slow, 0, time.Millisecond)
+	client.Client.Timeout = 20 * time.Millisecond
+	_, err := NewRequest[any](context.Background(), client, http.MethodGet, "/").Execute()
+	require.Error(t, err)
+
+	var netErr net.Error
+	require.True(t, errors.As(err, &netErr), "the transport error is reachable")
+	assert.True(t, netErr.Timeout())
+	assert.Equal(t, 0, StatusOf(err))
+
+	refused := fixedStatusServer(http.StatusOK)
+	refused.Close()
+	err = executeAgainst(t, refused, 0, false)
+	var opErr *net.OpError
+	assert.True(t, errors.As(err, &opErr), "a refused connection is a *net.OpError")
 }
