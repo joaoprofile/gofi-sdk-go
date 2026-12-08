@@ -3,6 +3,7 @@ package obs
 import (
 	"context"
 	"errors"
+	"os"
 	"testing"
 	"time"
 
@@ -13,6 +14,7 @@ import (
 	sdklog "go.opentelemetry.io/otel/sdk/log"
 	"go.opentelemetry.io/otel/sdk/metric"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
+	semconv "go.opentelemetry.io/otel/semconv/v1.37.0"
 	"google.golang.org/grpc"
 )
 
@@ -216,6 +218,26 @@ func TestNewResource_Attributes(t *testing.T) {
 	assert.Equal(t, "prod", got["environment"], "legacy attribute kept")
 	assert.Equal(t, "orders", got["k8s.namespace.name"], "OTEL_RESOURCE_ATTRIBUTES honoured")
 	assert.Equal(t, "unknown", got["service.version"])
+}
+
+// Replicas of a service sharing one series made every export look like a
+// counter reset, so rate() over the series was inflated by orders of magnitude.
+func TestNewResource_InstanceIDSeparatesReplicas(t *testing.T) {
+	instance := func() string {
+		t.Helper()
+		res, err := newResource(context.Background(), TeleConfig{ServiceName: "svc"})
+		require.NoError(t, err)
+		v, _ := res.Set().Value(semconv.ServiceInstanceIDKey)
+		return v.String()
+	}
+
+	t.Setenv("OTEL_RESOURCE_ATTRIBUTES", "")
+	host, err := os.Hostname()
+	require.NoError(t, err)
+	assert.Equal(t, host, instance(), "defaults to the hostname, unique per container")
+
+	t.Setenv("OTEL_RESOURCE_ATTRIBUTES", "service.instance.id=pod-7")
+	assert.Equal(t, "pod-7", instance(), "OTEL_RESOURCE_ATTRIBUTES wins")
 }
 
 func TestNewResource_Version(t *testing.T) {

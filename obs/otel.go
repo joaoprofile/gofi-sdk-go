@@ -2,9 +2,12 @@ package obs
 
 import (
 	"context"
+	"crypto/rand"
 	"crypto/tls"
+	"encoding/hex"
 	"errors"
 	"fmt"
+	"os"
 	"time"
 
 	"github.com/joaoprofile/gofi-sdk-go/obs/logging"
@@ -201,6 +204,7 @@ func newResource(ctx context.Context, cfg TeleConfig) (*resource.Resource, error
 		)
 	}
 	detected, err := resource.New(ctx,
+		resource.WithAttributes(semconv.ServiceInstanceID(instanceID())),
 		resource.WithFromEnv(),
 		resource.WithTelemetrySDK(),
 		resource.WithHost(),
@@ -218,6 +222,18 @@ func newResource(ctx context.Context, cfg TeleConfig) (*resource.Resource, error
 		return res, nil
 	}
 	return resource.Merge(res, resource.NewSchemaless(semconv.ServiceVersion("unknown")))
+}
+
+// instanceID keeps the replicas of a service apart: sharing one series, their
+// counters alternate on every export and rate() reads each switch as a reset.
+// The container hostname is unique per replica; OTEL_RESOURCE_ATTRIBUTES wins.
+func instanceID() string {
+	if host, err := os.Hostname(); err == nil && host != "" {
+		return host
+	}
+	b := make([]byte, 16)
+	_, _ = rand.Read(b)
+	return hex.EncodeToString(b)
 }
 
 // legacyViews renames standard runtime metrics to the pre-v0.3 gofi_* names.
