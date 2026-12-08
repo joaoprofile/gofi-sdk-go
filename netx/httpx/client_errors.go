@@ -11,6 +11,11 @@ type HttpError struct {
 	Err     string   `json:"error"`
 	Status  int      `json:"status"`
 	Cause   []string `json:"cause"`
+
+	// exchanged marks an error raised by the client around an HTTP exchange;
+	// received is then the status of the response it got, 0 when none arrived.
+	exchanged bool
+	received  int
 }
 
 func NewAPIError(status int, message string, err error) *HttpError {
@@ -33,6 +38,23 @@ func NewAPIError(status int, message string, err error) *HttpError {
 
 func (e *HttpError) Error() string {
 	return fmt.Sprintf("%s (status: %d, error: %s)", e.Message, e.Status, e.Err)
+}
+
+// StatusOf returns the status code of the HTTP response behind err, or 0 when
+// no response was received: network error, timeout, cancelled context,
+// client-side rate limiting, or an error that did not come from an HTTP
+// exchange. Unlike HttpError.Status, it never reports a status the client
+// made up (503 for a network error, 408 for retries exhausted on 429, 500
+// for an uncataloged error). An HttpError built by the caller keeps its Status.
+func StatusOf(err error) int {
+	var he *HttpError
+	if !errors.As(err, &he) {
+		return 0
+	}
+	if he.exchanged {
+		return he.received
+	}
+	return he.Status
 }
 
 func ParseError(jsonStr string) (*HttpError, error) {
@@ -72,5 +94,7 @@ func FromError(err error) *HttpError {
 		Status:  500,
 		Err:     "Internal Server Error",
 		Cause:   []string{"error not cataloged"},
+
+		exchanged: true,
 	}
 }

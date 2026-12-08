@@ -402,9 +402,13 @@ func (r *Request[T]) handleAPIError(resp *http.Response, statusCode int, message
 		if len(bodyBytes) > maxErrorBodyBytes {
 			body = string(bodyBytes[:maxErrorBodyBytes]) + "...[truncated]"
 		}
-		return NewAPIError(statusCode, message, errors.New(body))
+		apiErr := NewAPIError(statusCode, message, errors.New(body))
+		apiErr.exchanged, apiErr.received = true, resp.StatusCode
+		return apiErr
 	}
-	return NewAPIError(statusCode, message, errors.New("unexpected nil response"))
+	apiErr := NewAPIError(statusCode, message, errors.New("unexpected nil response"))
+	apiErr.exchanged = true
+	return apiErr
 }
 
 func (r *Request[T]) handleClientError(resp *http.Response) error {
