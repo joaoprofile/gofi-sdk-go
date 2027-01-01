@@ -356,6 +356,10 @@ tele, err := obs.Init(ctx, obs.TeleConfig{
 logging.Info("service started", slog.String("port", ":8080"))
 ```
 
+Values are masked by attribute key (`password`, `token`, `dbPassword`, `X-Api-Key`...), inside groups,
+string maps and headers too. Structs, raw JSON and error texts are logged as they are: give types that
+hold secrets a `LogValue` method.
+
 ---
 
 ### `sqln` — Database and cache
@@ -429,6 +433,7 @@ hits, err := sqln.FindFromCriteria[Product](ctx,
         Where(criteria.Match(s)).OrderBy(criteria.ByRelevance(s)),
 ).List()
 // Spec.Suggest + fts.RefreshLexicon (job): "did you mean" when nothing matched.
+// An index with Spec.Scope keeps one lexicon per scope: pass s.Scope(tenantID).
 fixed, changed, err := sqln.SuggestSearch(ctx, s)
 
 // Retry the whole transaction on serialization failures and deadlocks.
@@ -439,6 +444,12 @@ err = tx.Execute(ctx, func(ctx context.Context) error {
     return err
 })
 ```
+
+**Suggestions per tenant.** With `Spec.Scope` and `Spec.Suggest`, words of one tenant are never suggested
+to another: `Suggest` needs `Search.Scope(values...)` and returns `fts.ErrScopeRequired` without it.
+`Scope` selects the lexicon only; keep the tenant equality in the query. A lexicon created before this
+is reported as outdated. To upgrade it, write a migration that runs the old index's down statements and
+then the newly rendered up statements, and run `fts.RefreshLexicon` after it.
 
 **RDS / Aurora IAM auth** (`sqln/rdsauth`): databases accept the pod's AWS identity instead of a static password. Tokens last 15 minutes and are signed for every new connection (requires TLS).
 
@@ -503,6 +514,14 @@ if err != nil {
 }
 producer.SendMessage(ctx, msg)
 ```
+
+* A send error that wraps `msq.ErrPermanent` (too large, not encodable) fails again on every retry. When
+  the dead-letter copy of a message fails this way at the delivery limit, the message is rejected: the
+  broker's own dead-letter route gets it, or it is dropped.
+* `kafka.Config.MaxMessageBytes` (default 1 MiB) must grow together with the topics' `max.message.bytes`.
+* A body that is not JSON goes to the dead-letter topic in base64, marked `value_encoding: base64`.
+  Upgrade the consumers of that topic first: older versions read it as a JSON string.
+* NATS ignores a repeated message `Id` per subject, within the stream's duplicate window.
 
 ---
 
@@ -635,6 +654,11 @@ defer conn.Close()
 orders := ordersv1.NewOrdersClient(conn)
 ```
 
+`AuthConfig.PublicMethods` lists the methods served without a token, matched exactly; end an entry in
+`/` for a whole service or `.` for a package. A connection is limited to 250 concurrent streams unless
+`MaxConcurrentStreams` says otherwise. The text wrapped around a downstream gRPC status is logged, not
+sent: return an `errs.AppError` to choose the message the caller sees.
+
 With the orchestrator, `grpcserver.New(":9090").Register(func(r grpc.ServiceRegistrar) {...})` runs it
 next to the HTTP server; the readiness checks of the other components feed its health service.
 
@@ -745,6 +769,14 @@ gofi, the `iam` component builds it from the environment (`JWT_SECRET`,
 `ACCESS_TOKEN_TTL`, Redis sessions with `CACHE_TYPE=redis`) and takes the
 ports in `iam.Config`; see [examples/iam/login](examples/iam/login).
 
+* Return `port.ErrUnavailable` from a `UserPort` when the database is down, so the outage does not
+  count as failed logins; never for a wrong password or an unknown e-mail.
+* `IDPConfig.TenantID` / `AllowedTenants` (Microsoft) and `HostedDomain` (Google) restrict who can log
+  in. Without them any account of that provider is accepted. A field the provider cannot honour is an
+  error at startup.
+* Reusing a rotated refresh token revokes every session of the user; the token of a session that was
+  logged out is only refused.
+
 ---
 
 ## Installation
@@ -817,8 +849,8 @@ The `base/environment` module loads configuration from environment variables at 
 ### Production transport guard
 
 With `APP_ENVIRONMENT=prod` or `stage`, `Build` refuses to start when the database, cache, broker,
-OTLP exporter or object storage is reached without verified TLS, or when `TLS_INSECURE_SKIP_VERIFY`
-is set. `GOFI_ALLOW_INSECURE_TRANSPORT` downgrades the refusal to a logged warning for the listed
+OTLP exporter, object storage or SMTP server is reached without verified TLS, or when
+`TLS_INSECURE_SKIP_VERIFY` is set. `GOFI_ALLOW_INSECURE_TRANSPORT` downgrades the refusal to a logged warning for the listed
 resources; treat each use as a documented exception. An HTTP or gRPC server without TLS only logs a
 warning, unless `HTTP_REQUIRE_TLS=true` / `GRPC_REQUIRE_TLS=true`. See [SECURITY.md](SECURITY.md) for the full hardening guidance.
 
@@ -827,7 +859,9 @@ warning, unless `HTTP_REQUIRE_TLS=true` / `GRPC_REQUIRE_TLS=true`. See [SECURITY
 | Variable | Effect |
 | -------- | ------ |
 | `APP_ENVIRONMENT` | `dev`, `test`, `stage` or `prod`; any other value fails `Build` |
-| `GOFI_ALLOW_INSECURE_TRANSPORT` | in `prod`/`stage`, CSV of `database,cache,messaging,otlp,bucket,tls,http,grpc` or `all`: refusal becomes a warning |
+| `GOFI_ALLOW_INSECURE_TRANSPORT` | in `prod`/`stage`, CSV of `database,cache,messaging,otlp,bucket,mail,tls,http,grpc` or `all`: refusal becomes a warning |
+| `DATABASE_HOST` | required in `prod`/`stage`; empty means `localhost` on PostgreSQL, and `PGHOST` is ignored |
+| `CACHE_URI` | `host:port`, without scheme or credentials; the password goes in `CACHE_PASSWORD` |
 | `DATABASE_SSL_MODE` | empty means `verify-full` (`disable` for a local host) |
 | `DATABASE_SSL_ROOT_CERT` / `DATABASE_SSL_CERT` / `DATABASE_SSL_KEY` | server CA and client certificate (mTLS), PEM |
 | `DATABASE_LOG_QUERIES_PRETTY` | `true` prints the same statements to stderr laid out for reading: indented SQL, one argument per line, colored in a terminal; refused in `prod`/`stage`. In code: `connection.PrintQueries(os.Stderr)` |
@@ -837,16 +871,16 @@ warning, unless `HTTP_REQUIRE_TLS=true` / `GRPC_REQUIRE_TLS=true`. See [SECURITY
 | `MESSAGING_TLS_CA_FILE` / `_CERT_FILE` / `_KEY_FILE` / `_SERVER_NAME` | any of them enables TLS to the broker (CA, mTLS, SNI) |
 | `MESSAGING_TLS_INSECURE_SKIP_VERIFY` / `MESSAGING_ALLOW_PLAINTEXT_SASL` | development only; refused in `prod` |
 | `MESSAGING_MAX_DELIVERIES` / `MESSAGING_HANDLER_TIMEOUT` | delivery limit before dead-lettering; handler timeout (default 5 min) |
-| `HTTP_TLS_CERT_FILE` / `HTTP_TLS_KEY_FILE` / `HTTP_TLS_CLIENT_CA_FILE` / `HTTP_TLS_CLIENT_AUTH` | server TLS and mTLS |
+| `HTTP_TLS_CERT_FILE` / `HTTP_TLS_KEY_FILE` / `HTTP_TLS_CLIENT_CA_FILE` / `HTTP_TLS_CLIENT_AUTH` | server TLS and mTLS; with a client CA, the mode must be `verify_if_given` or `require_and_verify` |
 | `HTTP_REQUIRE_TLS` | in `prod`/`stage`, an HTTP server without TLS fails `Build` |
-| `GRPC_TLS_CERT_FILE` / `GRPC_TLS_KEY_FILE` / `GRPC_TLS_CLIENT_CA_FILE` / `GRPC_TLS_CLIENT_AUTH` | gRPC server TLS and mTLS (`grpcserver` component) |
+| `GRPC_TLS_CERT_FILE` / `GRPC_TLS_KEY_FILE` / `GRPC_TLS_CLIENT_CA_FILE` / `GRPC_TLS_CLIENT_AUTH` | gRPC server TLS and mTLS (`grpcserver` component), same modes |
 | `GRPC_REQUIRE_TLS` | in `prod`/`stage`, a gRPC server without TLS fails `Build` |
 | `HTTP_TRUSTED_PROXIES` | CSV of CIDRs (`private` = private networks); no proxy is trusted by default |
 | `HTTP_ALLOWED_ORIGINS` | CORS origins, also trusted by the CSRF check (falls back to `ALLOWED_ORIGINS`) |
 | `HTTP_ALLOWED_HEADERS` | CSV of request headers added to the CORS defaults (which already allow `traceparent`, `tracestate` and `baggage`), e.g. `sentry-trace` |
 | `HTTP_MAX_CONCURRENT` / `HTTP_RATE_LIMIT_FAIL_CLOSED` | concurrency limiter slots; answer 503 when the rate-limit backend fails |
 | `JWT_AUDIENCE` | `aud` issued and required |
-| `IAM_LOGIN_MAX_ATTEMPTS` / `IAM_LOGIN_LOCKOUT` | failed logins per e-mail before lockout (default 5, negative disables) and its duration (default 15m) |
+| `IAM_LOGIN_MAX_ATTEMPTS` / `IAM_LOGIN_LOCKOUT` | failed logins per e-mail, attempts in progress included, before lockout (default 5, negative disables) and its duration (default 15m) |
 | `OTEL_EXPORTER_OTLP_INSECURE` | TLS is the default; `true` (or an `http://` endpoint) sends plaintext |
 | `OTEL_EXPORTER_OTLP_CERTIFICATE` / `_CLIENT_CERTIFICATE` / `_CLIENT_KEY` | OTLP collector CA and mTLS |
 | `BUCKET_PRESIGN_MAX_TTL` | lowers the presigned URL lifetime cap (7 days at most) |
