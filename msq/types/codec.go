@@ -3,6 +3,7 @@ package types
 import (
 	"cmp"
 	"encoding/json"
+	"fmt"
 	"maps"
 	"strings"
 	"time"
@@ -118,16 +119,51 @@ func (b Binding) Decode(body []byte, headers map[string]string) Message {
 	return m
 }
 
+// envelope is the wire form of EncodingEnvelope.
+type envelope struct {
+	Message
+	// ValueEncoding is valueBase64 when Value is not JSON and travels as a
+	// base64 string; it is absent otherwise, so the format is unchanged.
+	ValueEncoding string `json:"value_encoding,omitempty"`
+}
+
+const valueBase64 = "base64"
+
+// EncodeEnvelope writes m as a JSON envelope. A Value that is not valid JSON
+// (a foreign body on its way to a dead-letter topic) travels in base64 and
+// DecodeEnvelope restores it; consumers older than this encoding read it as a
+// JSON string. An error wraps ErrPermanent.
+func EncodeEnvelope(m *Message) ([]byte, error) {
+	body, err := json.Marshal(m)
+	if err == nil {
+		return body, nil
+	}
+	e := envelope{Message: *m, ValueEncoding: valueBase64}
+	if e.Value, err = json.Marshal([]byte(m.Value)); err == nil {
+		body, err = json.Marshal(e)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("%w: encode envelope: %w", ErrPermanent, err)
+	}
+	return body, nil
+}
+
 // DecodeEnvelope reads a JSON envelope. Bodies that are not an envelope
 // (foreign producers) are delivered as the raw Value with a zero Id: the
 // provider sets one from the transport (see StableID) so that it stays the
 // same across redeliveries.
 func DecodeEnvelope(body []byte) Message {
-	var m Message
-	if err := json.Unmarshal(body, &m); err != nil || len(m.Value) == 0 {
+	var e envelope
+	if err := json.Unmarshal(body, &e); err != nil || len(e.Value) == 0 {
 		return Message{Value: json.RawMessage(body), Timestamp: time.Now()}
 	}
-	return m
+	if e.ValueEncoding == valueBase64 {
+		var raw []byte
+		if json.Unmarshal(e.Value, &raw) == nil {
+			e.Value = raw
+		}
+	}
+	return e.Message
 }
 
 // StableID maps a transport message id (SQS MessageId, AMQP message-id,

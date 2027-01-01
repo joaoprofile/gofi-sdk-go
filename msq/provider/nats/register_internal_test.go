@@ -45,3 +45,28 @@ func TestConfigRedactsSecrets(t *testing.T) {
 		}
 	}
 }
+
+// URL may list servers with credentials in the userinfo.
+func TestConfigRedactsURLCredentials(t *testing.T) {
+	cfg := Config{URL: "nats://u:s3cret-pw@n1:4222, nats://s3cret-token@n2:4222,n3:4222,u:s3cret@n4,nats://u:s3cret%zz@n5"}
+	js, _ := json.Marshal(cfg)
+	for _, out := range []string{fmt.Sprintf("%v", cfg), fmt.Sprintf("%+v", cfg), fmt.Sprintf("%#v", cfg), string(js), cfg.LogValue().String()} {
+		if strings.Contains(out, "s3cret") {
+			t.Errorf("secret not redacted: %s", out)
+		}
+		for _, host := range []string{"n1:4222", "n2:4222", "n3:4222", "n4", "n5"} {
+			if !strings.Contains(out, host) {
+				t.Errorf("host %s missing: %s", host, out)
+			}
+		}
+	}
+}
+
+func TestNewErrorHidesURLCredentials(t *testing.T) {
+	for _, u := range []string{"nats://u:s3cret@127.0.0.1:1", "nats://u:s3cret%zz@127.0.0.1:1"} {
+		_, err := New(Config{URL: u})
+		if err == nil || strings.Contains(err.Error(), "s3cret") || !strings.Contains(err.Error(), "127.0.0.1:1") {
+			t.Errorf("err = %v, want the server without its credentials", err)
+		}
+	}
+}

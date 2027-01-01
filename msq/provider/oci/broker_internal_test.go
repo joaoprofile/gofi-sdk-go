@@ -40,9 +40,15 @@ type mockQueueClient struct {
 	limits         []int // Limit of every GetMessages
 	visibilities   []int // VisibilityInSeconds of every GetMessages
 	renewed        []int // VisibilityInSeconds of every UpdateMessage
+	put            []string
 }
 
-func (m *mockQueueClient) PutMessages(_ context.Context, _ queue.PutMessagesRequest) (queue.PutMessagesResponse, error) {
+func (m *mockQueueClient) PutMessages(_ context.Context, in queue.PutMessagesRequest) (queue.PutMessagesResponse, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, e := range in.Messages {
+		m.put = append(m.put, *e.Content)
+	}
 	return m.putResp, m.putErr
 }
 
@@ -596,4 +602,52 @@ func TestOCIConsumerHandleTransportMetadata(t *testing.T) {
 func TestOCIConsumerHandleReject(t *testing.T) {
 	client := handleResult(t, types.Reject)
 	assert.Equal(t, 1, client.deleteCalls)
+}
+
+// The renewal must stop when a handler panics, or the message would stay
+// invisible until the process ends.
+func TestOCIConsumerPanicReleasesTheLease(t *testing.T) {
+	client := &mockQueueClient{getOnce: true, getResp: queue.GetMessagesResponse{Messages: ociMessages(1)}}
+	c := newTestOCIConsumer(client, types.ConsumeConfig{QueueID: "q", VisibilityTimeout: time.Second})
+	ctx, cancel := context.WithTimeout(t.Context(), 1200*time.Millisecond) // three renewal periods
+	defer cancel()
+	require.NoError(t, c.Consume(ctx, port.MessageHandlerFunc(func(context.Context, *types.Message) (types.Result, error) {
+		panic("boom")
+	})))
+	assert.Empty(t, client.renewed)
+	assert.Zero(t, client.deleteCalls)
+}
+
+// A body that is not JSON can still be dead-lettered.
+func TestOCIProducerSendsNonJSONValues(t *testing.T) {
+	client := &mockQueueClient{putResp: putRespWithN(1)}
+	p := newTestOCIProducer(client)
+	m := testMessageWithTopic("ocid1.queue.oc1..test", nil)
+	m.Value = []byte("not json")
+	require.NoError(t, p.SendMessage(t.Context(), m))
+	require.NoError(t, p.SendMessagesBatch(t.Context(), []*types.Message{m}))
+	require.Len(t, client.put, 2)
+	for _, content := range client.put {
+		got := newTestOCIConsumer(client, types.ConsumeConfig{QueueID: "q"}).decode(queue.GetMessage{Content: &content})
+		assert.Equal(t, "not json", string(got.Value))
+		assert.Equal(t, m.Id, got.Id)
+	}
+}
+
+type serviceError struct {
+	ocicommon.ServiceError
+	status int
+	code   string
+}
+
+func (e serviceError) Error() string          { return e.code }
+func (e serviceError) GetHTTPStatusCode() int { return e.status }
+func (e serviceError) GetCode() string        { return e.code }
+
+func TestOCISendErrorClassification(t *testing.T) {
+	assert.ErrorIs(t, sendError(serviceError{status: 400, code: "InvalidParameter"}), types.ErrPermanent)
+	assert.ErrorIs(t, sendError(serviceError{status: 413, code: "PayloadTooLarge"}), types.ErrPermanent)
+	for _, transient := range []error{serviceError{status: 429, code: "TooManyRequests"}, serviceError{status: 404, code: "NotAuthorizedOrNotFound"}, errors.New("timeout")} {
+		assert.NotErrorIs(t, sendError(transient), types.ErrPermanent)
+	}
 }

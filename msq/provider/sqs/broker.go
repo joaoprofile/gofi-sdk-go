@@ -4,7 +4,6 @@ package sqs
 import (
 	"cmp"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -125,15 +124,27 @@ func (p *sqsProducer) SendMessage(ctx context.Context, msg *types.Message) error
 	if err != nil {
 		return err
 	}
-	body, err := json.Marshal(msg)
+	body, err := types.EncodeEnvelope(msg)
 	if err != nil {
-		return fmt.Errorf("sqs producer: marshal: %w", err)
+		return fmt.Errorf("sqs producer: %w", err)
 	}
 	in := &awssqs.SendMessageInput{QueueUrl: &url, MessageBody: awssdk.String(string(body))}
 	if isFIFO(url) {
 		in.MessageGroupId, in.MessageDeduplicationId = fifoIDs(msg)
 	}
-	_, err = p.client.SendMessage(ctx, in)
+	if _, err = p.client.SendMessage(ctx, in); err != nil {
+		return fmt.Errorf("sqs producer: %w", sendError(err))
+	}
+	return nil
+}
+
+// sendError marks the errors a retry cannot fix: SQS answers a message that is
+// too large or has characters it does not accept with one of these codes.
+func sendError(err error) error {
+	var api interface{ ErrorCode() string }
+	if errors.As(err, &api) && (api.ErrorCode() == "InvalidParameterValue" || api.ErrorCode() == "InvalidMessageContents") {
+		return fmt.Errorf("%w: %w", types.ErrPermanent, err)
+	}
 	return err
 }
 
@@ -168,9 +179,9 @@ func (p *sqsProducer) SendMessagesBatch(ctx context.Context, msgs []*types.Messa
 func (p *sqsProducer) sendChunk(ctx context.Context, url string, msgs []*types.Message) error {
 	entries := make([]sqstypes.SendMessageBatchRequestEntry, 0, len(msgs))
 	for i, m := range msgs {
-		body, err := json.Marshal(m)
+		body, err := types.EncodeEnvelope(m)
 		if err != nil {
-			return fmt.Errorf("sqs producer batch: marshal: %w", err)
+			return fmt.Errorf("sqs producer batch: %w", err)
 		}
 		entry := sqstypes.SendMessageBatchRequestEntry{
 			Id:          awssdk.String(strconv.Itoa(i)),
@@ -268,9 +279,9 @@ func (c *sqsConsumer) poll(ctx context.Context, url string, handler port.Message
 	for i := range out.Messages {
 		stops[&out.Messages[i]] = c.keepAlive(ctx, url, out.Messages[i])
 	}
-	run := func(m *sqstypes.Message) {
+	run := func(m *sqstypes.Message) types.Result {
 		defer slots.Release(1)
-		c.handle(ctx, url, *m, handler, stops[m])
+		return c.handle(ctx, url, *m, handler, stops[m])
 	}
 	if !fifo {
 		for i := range out.Messages {
@@ -293,8 +304,22 @@ func (c *sqsConsumer) poll(ctx context.Context, url string, handler port.Message
 	for _, g := range order {
 		msgs := groups[g]
 		pool.Enqueue(func() {
+			// After a Nack (or a panic) the messages behind it are handed
+			// back unhandled: acking them would break the group's order.
+			// Their visibility ends with the nacked one's, and SQS delivers
+			// the group from its first message again.
+			started := 0
+			defer func() {
+				for _, m := range msgs[started:] {
+					stops[m]()
+					slots.Release(1)
+				}
+			}()
 			for _, m := range msgs {
-				run(m)
+				started++
+				if run(m) == types.Nack {
+					return
+				}
 			}
 		})
 	}
@@ -313,8 +338,9 @@ func (c *sqsConsumer) keepAlive(ctx context.Context, url string, m sqstypes.Mess
 }
 
 // handle stops the lease renewal before settling, so a renewal never races
-// the delete.
-func (c *sqsConsumer) handle(ctx context.Context, url string, sqsMsg sqstypes.Message, handler port.MessageHandler, stopLease func()) {
+// the delete, and when the handler panics, so the message is redelivered.
+func (c *sqsConsumer) handle(ctx context.Context, url string, sqsMsg sqstypes.Message, handler port.MessageHandler, stopLease func()) types.Result {
+	defer stopLease()
 	msg := decode(c.cfg.Topic, sqsMsg)
 
 	result, err := handler.Handle(ctx, &msg)
@@ -330,6 +356,7 @@ func (c *sqsConsumer) handle(ctx context.Context, url string, sqsMsg sqstypes.Me
 		// Ack, Ignore and Reject (delivery limit reached) remove it.
 		c.delete(ctx, url, sqsMsg)
 	}
+	return result
 }
 
 // decode sets Topic to the queue consumed and DeliveryCount from

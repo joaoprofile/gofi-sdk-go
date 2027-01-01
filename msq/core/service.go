@@ -6,11 +6,14 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
+	"runtime/debug"
 	"sync"
 	"time"
 
 	"github.com/joaoprofile/gofi-sdk-go/msq/port"
 	"github.com/joaoprofile/gofi-sdk-go/msq/types"
+	"github.com/joaoprofile/gofi-sdk-go/obs/logging"
 )
 
 // BrokerService is the central facade of the msq package, obtained via msq.New.
@@ -58,11 +61,24 @@ func (d ConsumeDefaults) apply(cfg types.ConsumeConfig) types.ConsumeConfig {
 // NewService builds a BrokerService from validated configuration.
 // Use msq.New instead of calling this directly.
 func NewService(cfg ServiceConfig) *BrokerService {
-	emit := cfg.OnEvent
-	if emit == nil {
-		emit = func(context.Context, types.BrokerEvent) {}
+	return &BrokerService{broker: cfg.Broker, tel: telemetry{system: cfg.System}, emit: safeEmit(cfg.OnEvent), defaults: cfg.Defaults}
+}
+
+// safeEmit contains panics of the OnEvent callback: it runs on the goroutines
+// that settle messages, outside the recovery of the handler.
+func safeEmit(onEvent func(context.Context, types.BrokerEvent)) func(context.Context, types.BrokerEvent) {
+	if onEvent == nil {
+		return func(context.Context, types.BrokerEvent) {}
 	}
-	return &BrokerService{broker: cfg.Broker, tel: telemetry{system: cfg.System}, emit: emit, defaults: cfg.Defaults}
+	return func(ctx context.Context, event types.BrokerEvent) {
+		defer func() {
+			if r := recover(); r != nil {
+				logging.Error("msq: OnEvent panicked",
+					slog.Any("event", event.Type), slog.String("topic", event.Topic), slog.Any("panic", r), slog.String("stack", string(debug.Stack())))
+			}
+		}()
+		onEvent(ctx, event)
+	}
 }
 
 // NewProducer returns an instrumented Producer from the underlying broker.

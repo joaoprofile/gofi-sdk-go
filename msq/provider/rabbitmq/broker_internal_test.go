@@ -103,6 +103,9 @@ func (m *mockChannel) Consume(_, _ string, _, _, _, _ bool, _ amqp.Table) (<-cha
 func (m *mockChannel) Cancel(consumer string, _ bool) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if m.closed {
+		return amqp.ErrClosed
+	}
 	m.canceledTag = consumer
 	close(m.deliveries)
 	m.deliveries = make(chan amqp.Delivery, 8)
@@ -592,4 +595,91 @@ func TestEnvelopeIsDefault(t *testing.T) {
 	assert.Equal(t, in.Id, out.Id)
 	assert.Equal(t, "orders", out.Topic)
 	assert.Nil(t, ch.published[0].Headers)
+}
+
+// channelAck settles like the broker: a delivery can only be settled on the
+// channel it came from while that channel is open.
+type channelAck struct {
+	ch    *mockChannel
+	acked atomic.Int32
+	lost  atomic.Int32
+}
+
+func (a *channelAck) settle() error {
+	if a.ch.IsClosed() {
+		a.lost.Add(1)
+		return amqp.ErrClosed
+	}
+	a.acked.Add(1)
+	return nil
+}
+
+func (a *channelAck) Ack(uint64, bool) error        { return a.settle() }
+func (a *channelAck) Nack(uint64, bool, bool) error { return a.settle() }
+func (a *channelAck) Reject(uint64, bool) error     { return a.settle() }
+
+// Closing the channel before the handlers finish loses their acks: every
+// deploy reprocessed the messages in flight.
+func TestConsumeSettlesInFlightMessagesOnShutdown(t *testing.T) {
+	ch := newMockChannel()
+	c := newConsumer(t, openerOf(ch))
+	started, finish := make(chan struct{}), make(chan struct{})
+	var handled atomic.Int32
+	cancel, done := run(c, port.MessageHandlerFunc(func(context.Context, *types.Message) (types.Result, error) {
+		handled.Add(1)
+		close(started)
+		<-finish
+		return types.Ack, nil
+	}))
+	ack := &channelAck{ch: ch}
+	d := delivery("x")
+	d.Acknowledger = ack
+	ch.push(d)
+	<-started
+	ch.mu.Lock()
+	buffered := ch.deliveries
+	ch.mu.Unlock()
+	cancel()
+	require.Eventually(t, func() bool {
+		ch.mu.Lock()
+		defer ch.mu.Unlock()
+		return ch.canceledTag == c.tag || ch.closed
+	}, time.Second, time.Millisecond)
+	assert.Empty(t, buffered)
+	close(finish)
+	require.NoError(t, <-done)
+	assert.Equal(t, int32(1), ack.acked.Load(), "the ack reaches the broker")
+	assert.Zero(t, ack.lost.Load())
+	assert.True(t, ch.IsClosed(), "the channel is closed after the drain")
+}
+
+// Deliveries prefetched but not started when the shutdown begins go back to
+// the queue instead of delaying it.
+func TestConsumeDoesNotStartBufferedMessagesOnShutdown(t *testing.T) {
+	ch := newMockChannel()
+	c := newConsumer(t, openerOf(ch))
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	ack := &channelAck{ch: ch}
+	d := delivery("x")
+	d.Acknowledger = ack
+	ch.push(d)
+	require.NoError(t, c.Consume(ctx, port.MessageHandlerFunc(func(context.Context, *types.Message) (types.Result, error) {
+		t.Error("handler started after the shutdown")
+		return types.Ack, nil
+	})))
+	assert.Zero(t, ack.acked.Load())
+	assert.True(t, ch.IsClosed(), "closing the channel requeues it")
+}
+
+// A body that is not JSON can still be dead-lettered in envelope mode.
+func TestProducerSendsNonJSONValues(t *testing.T) {
+	ch := newMockChannel()
+	p := &amqpProducer{opener: openerOf(ch), exchange: "ex", encoding: types.EncodingEnvelope}
+	m := testMessageWithTopic("orders", nil)
+	m.Value = []byte("not json")
+	require.NoError(t, p.SendMessage(t.Context(), m))
+	got := decode(&amqp.Delivery{Body: ch.published[0].Body, RoutingKey: "orders"})
+	assert.Equal(t, "not json", string(got.Value))
+	assert.Equal(t, m.Id, got.Id)
 }

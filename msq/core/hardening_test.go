@@ -3,6 +3,7 @@ package core_test
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -380,4 +381,54 @@ func TestProducer_PartialBatchFailureReportsOnlyTheFailedMessages(t *testing.T) 
 	assert.Equal(t, types.EventMessageSent, byID[batch[0].Id.String()])
 	assert.Equal(t, types.EventProducerError, byID[batch[1].Id.String()])
 	assert.Equal(t, types.EventMessageSent, byID[batch[2].Id.String()])
+}
+
+// A dead letter that can never be published must not keep the message coming
+// back (and, on Kafka, its partition blocked); any other failure keeps it.
+func TestPipeline_DeadLetterPublishFailure(t *testing.T) {
+	permanent := fmt.Errorf("kafka: %w: too large", types.ErrPermanent)
+	for name, tc := range map[string]struct {
+		sendErr    error
+		deliveries int
+		want       types.Result
+	}{
+		"permanent at the limit":     {permanent, 3, types.Reject},
+		"permanent below the limit":  {permanent, 2, types.Nack},
+		"permanent, count unknown":   {permanent, 0, types.Nack},
+		"transient at the limit":     {errors.New("broker down"), 3, types.Nack},
+		"transient beyond the limit": {errors.New("broker down"), 30, types.Nack},
+	} {
+		t.Run(name, func(t *testing.T) {
+			events := &eventLog{}
+			e := newService(t, events)
+			e.b.sendErr = tc.sendErr
+			h := e.pipeline(t, types.ConsumeConfig{Topic: "orders", MaxDeliveries: 3, DeadLetterTopic: "orders.dlq"},
+				port.MessageHandlerFunc(func(context.Context, *types.Message) (types.Result, error) {
+					return types.Nack, errors.New("poison")
+				}))
+			m := msg(t)
+			m.DeliveryCount = tc.deliveries
+			res, err := h.Handle(t.Context(), m)
+			assert.Equal(t, tc.want, res)
+			assert.EqualError(t, err, "poison")
+			assert.NotContains(t, events.types(), types.EventMessageDeadLettered)
+		})
+	}
+}
+
+// OnEvent runs on the goroutine that settles the message: a panic there left
+// the message unsettled, and on Kafka it ended the process.
+func TestOnEventPanicIsContained(t *testing.T) {
+	b := newCaptureBroker()
+	e := env{b: b, svc: core.NewService(core.ServiceConfig{Broker: b, OnEvent: func(context.Context, types.BrokerEvent) { panic("boom") }})}
+	h := e.pipeline(t, types.ConsumeConfig{Topic: "orders"},
+		port.MessageHandlerFunc(func(context.Context, *types.Message) (types.Result, error) { return types.Ack, nil }))
+	require.NotPanics(t, func() {
+		res, err := h.Handle(t.Context(), msg(t))
+		assert.NoError(t, err)
+		assert.Equal(t, types.Ack, res)
+	})
+	p, err := e.svc.NewProducer()
+	require.NoError(t, err)
+	require.NotPanics(t, func() { assert.NoError(t, p.SendMessage(t.Context(), msg(t))) })
 }

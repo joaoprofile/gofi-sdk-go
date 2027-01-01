@@ -4,6 +4,7 @@ package kafka
 import (
 	"context"
 	"errors"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -688,4 +689,40 @@ func TestKafkaProducerSendMessagesBatch_ErrorNamesTheCauseAndPartition(t *testin
 	assert.Contains(t, err.Error(), sarama.ErrNotLeaderForPartition.Error()+" (partition 7) x2")
 	var perMessage sarama.ProducerErrors
 	assert.True(t, errors.As(err, &perMessage), "sarama's errors stay reachable")
+}
+
+// A record over the size limit fails the same way every time. It used to be
+// indistinguishable from a broker failure, so a poison message whose dead
+// letter did not fit blocked its partition forever.
+func TestKafkaProducerOversizedRecordIsPermanent(t *testing.T) {
+	broker := sarama.NewMockBroker(t, 1)
+	defer broker.Close()
+	broker.SetHandlerByMap(map[string]sarama.MockResponse{
+		"ApiVersionsRequest": sarama.NewMockApiVersionsResponse(t),
+		"MetadataRequest":    sarama.NewMockMetadataResponse(t).SetBroker(broker.Addr(), broker.BrokerID()).SetLeader("orders", 0, broker.BrokerID()),
+		"ProduceRequest":     sarama.NewMockProduceResponse(t),
+	})
+	send := func(maxBytes, size int) error {
+		b, err := New(Config{Brokers: []string{broker.Addr()}, Acks: "leader", MaxMessageBytes: maxBytes})
+		require.NoError(t, err)
+		p, err := b.NewProducer()
+		require.NoError(t, err)
+		defer p.Close()
+		return p.SendMessage(t.Context(), testMessageWithTopic("orders", strings.Repeat("x", size)))
+	}
+	require.NoError(t, send(0, 1000))
+	assert.ErrorIs(t, send(0, 1<<20), types.ErrPermanent, "the default limit is 1 MiB")
+	assert.NoError(t, send(3<<20, 1<<20))
+	assert.ErrorIs(t, send(500, 1000), types.ErrPermanent)
+	_, err := New(Config{MaxMessageBytes: -1})
+	assert.Error(t, err)
+}
+
+func TestKafkaSendErrorClassification(t *testing.T) {
+	assert.NoError(t, sendError(nil))
+	assert.ErrorIs(t, sendError(sarama.ErrMessageSizeTooLarge), types.ErrPermanent)
+	for _, transient := range []error{sarama.ErrNotLeaderForPartition, sarama.ErrTopicAuthorizationFailed, sarama.ErrOutOfBrokers, context.DeadlineExceeded} {
+		assert.NotErrorIs(t, sendError(transient), types.ErrPermanent)
+		assert.ErrorIs(t, sendError(transient), transient)
+	}
 }

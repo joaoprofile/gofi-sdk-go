@@ -3,7 +3,6 @@ package redis
 import (
 	"cmp"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -38,9 +37,9 @@ func (p *streamProducer) args(msg *types.Message) (*goredis.XAddArgs, error) {
 	if msg.Topic == "" {
 		return nil, errors.New("redis producer: msg.Topic (stream) must be set")
 	}
-	payload, err := json.Marshal(msg)
+	payload, err := types.EncodeEnvelope(msg)
 	if err != nil {
-		return nil, fmt.Errorf("redis producer: marshal failed: %w", err)
+		return nil, fmt.Errorf("redis producer: %w", err)
 	}
 	return &goredis.XAddArgs{Stream: msg.Topic, MaxLen: p.maxLen, Approx: p.maxLen > 0, Values: []any{streamField, payload}}, nil
 }
@@ -250,9 +249,11 @@ func (c *streamConsumer) keepAlive(ctx context.Context, id string) func() {
 	})
 }
 
-// handle stops the idle reset before settling, so it never races the ack.
+// handle stops the idle reset before settling, so it never races the ack, and
+// when the handler panics, so the entry is redelivered.
 // Topic is the stream the entry was read from, never the payload's.
 func (c *streamConsumer) handle(ctx context.Context, xm goredis.XMessage, deliveries int, handler port.MessageHandler, stopLease func()) {
+	defer stopLease()
 	payload, _ := xm.Values[streamField].(string)
 	msg := types.DecodeEnvelope([]byte(payload))
 	msg.Topic = c.cfg.Topic

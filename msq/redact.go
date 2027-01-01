@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log/slog"
+	"strings"
 )
 
 // redactedValue replaces a secret in printed or logged configuration.
@@ -16,6 +17,14 @@ func redact(s string) string {
 	return redactedValue
 }
 
+// redactAddr drops the credentials an address may carry (user:password@host).
+func redactAddr(addr string) string {
+	if i := strings.LastIndexByte(addr, '@'); i >= 0 {
+		return redactedValue + addr[i:]
+	}
+	return addr
+}
+
 // The aliases drop the methods below, so formatting them does not recurse.
 type (
 	plainProviderConfig  ProviderConfig
@@ -24,8 +33,9 @@ type (
 )
 
 func (c ProviderConfig) redacted() plainProviderConfig {
+	c.Addr = redactAddr(c.Addr)
 	c.Password = redact(c.Password)
-	c.Redis.Password = redact(c.Redis.Password)
+	c.Redis = RedisConnection(c.Redis.redacted())
 	c.OCI.PrivateKey = redact(c.OCI.PrivateKey)
 	return plainProviderConfig(c)
 }
@@ -43,6 +53,7 @@ func (c ProviderConfig) LogValue() slog.Value { return slog.StringValue(c.String
 func (c ProviderConfig) MarshalJSON() ([]byte, error) { return json.Marshal(c.redacted()) }
 
 func (c RedisConnection) redacted() plainRedisConnection {
+	c.Addr = redactAddr(c.Addr)
 	c.Password = redact(c.Password)
 	return plainRedisConnection(c)
 }

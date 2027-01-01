@@ -2,7 +2,9 @@ package redis
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"strings"
 
 	"github.com/joaoprofile/gofi-sdk-go/msq"
 )
@@ -24,6 +26,10 @@ func init() {
 
 // configFrom applies ProviderConfig.TLS to the Redis connection too.
 func configFrom(cfg msq.ProviderConfig) (Config, error) {
+	if a := cfg.Redis.Addr; strings.Contains(a, "://") || strings.Contains(a, "@") && !strings.HasPrefix(a, "/") {
+		// Not repeated: a URL may carry credentials.
+		return Config{}, errors.New("redis: the address must be host:port, without scheme or credentials")
+	}
 	c := Config{
 		Mode:       Mode(cfg.Redis.Mode),
 		Addr:       cfg.Redis.Addr,

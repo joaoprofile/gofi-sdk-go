@@ -8,10 +8,12 @@ import (
 	"fmt"
 	"log/slog"
 	"net/url"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
+	"github.com/joaoprofile/gofi-sdk-go/msq/types"
 	"github.com/joaoprofile/gofi-sdk-go/msq/worker"
 	"github.com/joaoprofile/gofi-sdk-go/obs/logging"
 	"github.com/rabbitmq/amqp091-go"
@@ -248,6 +250,9 @@ func (c *Conn) channel() (amqpChannel, error) {
 type realChannel struct {
 	*amqp091.Channel
 	returns *returnTracker // set by Confirm
+	// closeReason waits for the channel to close and returns why (nil when it
+	// was closed on purpose); set by Confirm.
+	closeReason func() *amqp091.Error
 }
 
 // Confirm puts the channel in confirm mode and starts tracking basic.return,
@@ -257,6 +262,8 @@ func (r *realChannel) Confirm(noWait bool) error {
 		return err
 	}
 	r.returns = newReturnTracker(r.NotifyReturn(make(chan amqp091.Return, 64)))
+	closed := r.NotifyClose(make(chan *amqp091.Error, 1))
+	r.closeReason = sync.OnceValue(func() *amqp091.Error { return <-closed })
 	return nil
 }
 
@@ -283,10 +290,27 @@ func (r *realChannel) Publish(ctx context.Context, exchange, key string, msg amq
 			return err
 		}
 		if !acked {
-			return errors.New("rabbitmq: publish nacked by broker")
+			var reason *amqp091.Error
+			if r.IsClosed() {
+				reason = r.closeReason()
+			}
+			return unconfirmed(reason, len(msg.Body))
 		}
 		return r.returns.result(p)
 	}, nil
+}
+
+// unconfirmed is the error of a publish the broker did not ack. It refuses a
+// message above max_message_size by closing the channel, which fails every
+// publish waiting on it: only the one with the reported size is permanent.
+func unconfirmed(reason *amqp091.Error, size int) error {
+	switch {
+	case reason == nil:
+		return errors.New("rabbitmq: publish nacked by broker")
+	case reason.Code == amqp091.PreconditionFailed && strings.Contains(reason.Reason, fmt.Sprintf("message size %d is larger", size)):
+		return fmt.Errorf("%w: rabbitmq: %w", types.ErrPermanent, reason)
+	}
+	return fmt.Errorf("rabbitmq: channel closed before the publish was confirmed: %w", reason)
 }
 
 // ErrUnroutable is returned when the broker has no queue bound for the

@@ -3,9 +3,10 @@ package oci
 import (
 	"cmp"
 	"context"
-	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
+	"net/http"
 	"time"
 
 	"github.com/google/uuid"
@@ -14,6 +15,7 @@ import (
 	"github.com/joaoprofile/gofi-sdk-go/msq/types"
 	"github.com/joaoprofile/gofi-sdk-go/msq/worker"
 	"github.com/joaoprofile/gofi-sdk-go/obs/logging"
+	ocicommon "github.com/oracle/oci-go-sdk/v65/common"
 	"github.com/oracle/oci-go-sdk/v65/queue"
 )
 
@@ -94,9 +96,9 @@ func (p *ociProducer) SendMessage(ctx context.Context, msg *types.Message) error
 	if msg.Topic == "" {
 		return fmt.Errorf("oci producer: msg.Topic (queue OCID) must be set")
 	}
-	body, err := json.Marshal(msg)
+	body, err := types.EncodeEnvelope(msg)
 	if err != nil {
-		return fmt.Errorf("oci producer: marshal failed: %w", err)
+		return fmt.Errorf("oci producer: %w", err)
 	}
 	content := string(body)
 	resp, err := p.client.PutMessages(ctx, queue.PutMessagesRequest{
@@ -104,12 +106,23 @@ func (p *ociProducer) SendMessage(ctx context.Context, msg *types.Message) error
 		Messages: []queue.PutMessagesDetailsEntry{{Content: &content}},
 	})
 	if err != nil {
-		return fmt.Errorf("oci producer: put failed: %w", err)
+		return fmt.Errorf("oci producer: put failed: %w", sendError(err))
 	}
 	if len(resp.Messages) == 0 {
 		return fmt.Errorf("oci producer: no message confirmation received")
 	}
 	return nil
+}
+
+// sendError marks the errors a retry cannot fix: OCI refuses content that is
+// too large or invalid with one of these answers.
+func sendError(err error) error {
+	var svc ocicommon.ServiceError
+	ok := errors.As(err, &svc)
+	if ok && (svc.GetHTTPStatusCode() == http.StatusRequestEntityTooLarge || svc.GetCode() == "InvalidParameter") {
+		return fmt.Errorf("%w: %w", types.ErrPermanent, err)
+	}
+	return err
 }
 
 func (p *ociProducer) SendMessagesBatch(ctx context.Context, msgs []*types.Message) error {
@@ -120,9 +133,9 @@ func (p *ociProducer) SendMessagesBatch(ctx context.Context, msgs []*types.Messa
 	for queueID, batch := range byQueue {
 		entries := make([]queue.PutMessagesDetailsEntry, 0, len(batch))
 		for _, m := range batch {
-			body, err := json.Marshal(m)
+			body, err := types.EncodeEnvelope(m)
 			if err != nil {
-				return fmt.Errorf("oci producer batch: marshal failed: %w", err)
+				return fmt.Errorf("oci producer batch: %w", err)
 			}
 			content := string(body)
 			entries = append(entries, queue.PutMessagesDetailsEntry{Content: &content})
@@ -133,7 +146,7 @@ func (p *ociProducer) SendMessagesBatch(ctx context.Context, msgs []*types.Messa
 			Messages: entries,
 		})
 		if err != nil {
-			return fmt.Errorf("oci producer batch: %w", err)
+			return fmt.Errorf("oci producer batch: %w", sendError(err))
 		}
 		if len(resp.Messages) != len(entries) {
 			return fmt.Errorf("oci producer batch: expected %d confirmations, got %d", len(entries), len(resp.Messages))
@@ -230,8 +243,9 @@ func (c *ociConsumer) keepAlive(ctx context.Context, m queue.GetMessage) func() 
 }
 
 // handle stops the lease renewal before settling, so a renewal never races
-// the delete.
+// the delete, and when the handler panics, so the message is redelivered.
 func (c *ociConsumer) handle(ctx context.Context, ociMsg queue.GetMessage, handler port.MessageHandler, stopLease func()) {
+	defer stopLease()
 	msg := c.decode(ociMsg)
 
 	result, err := handler.Handle(ctx, &msg)

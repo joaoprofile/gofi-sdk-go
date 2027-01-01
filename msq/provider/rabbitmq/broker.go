@@ -3,7 +3,6 @@ package rabbitmq
 import (
 	"cmp"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -267,9 +266,9 @@ func (p *amqpProducer) publishing(msg *types.Message) (amqp091.Publishing, error
 		}
 		return pub, nil
 	}
-	body, err := json.Marshal(msg)
+	body, err := types.EncodeEnvelope(msg)
 	if err != nil {
-		return pub, fmt.Errorf("rabbitmq producer: marshal failed: %w", err)
+		return pub, fmt.Errorf("rabbitmq producer: %w", err)
 	}
 	pub.Body = body
 	return pub, nil
@@ -308,18 +307,24 @@ func (c *amqpConsumer) current() (amqpChannel, string) {
 
 // Consume delivers messages until ctx ends. A lost channel (or connection)
 // is re-opened with backoff; unacked messages are redelivered by the broker.
+//
+// The channel outlives the handlers: when ctx ends the broker stops
+// delivering, running handlers finish (bounded by HandlerTimeout) and settle
+// their messages, and only then the channel closes, which requeues the
+// prefetched messages that never started.
 func (c *amqpConsumer) Consume(ctx context.Context, handler port.MessageHandler) error {
+	defer func() {
+		ch, _ := c.current()
+		ch.Close()
+	}()
 	pool := worker.New(c.concurrency)
 	defer pool.Close()
 
-	stop := context.AfterFunc(ctx, func() {
-		ch, _ := c.current()
-		ch.Close()
-	})
-	defer stop()
-
 	backoff := worker.Backoff{Min: worker.ReceiveBackoffMin, Max: worker.ReceiveBackoffMax}
 	for {
+		if ctx.Err() != nil {
+			return nil
+		}
 		ch, queue := c.current()
 		deliveries, err := ch.Consume(queue, c.tag, false, false, false, false, nil)
 		if err != nil {
@@ -330,9 +335,19 @@ func (c *amqpConsumer) Consume(ctx context.Context, handler port.MessageHandler)
 				return fmt.Errorf("rabbitmq consumer: register failed: %w", err)
 			}
 		} else {
+			// Per registration: a channel re-opened, or a registration made,
+			// while ctx was ending is canceled too.
+			stop := context.AfterFunc(ctx, func() {
+				if err := ch.Cancel(c.tag, false); err != nil {
+					ch.Close() // still ends deliveries
+				}
+			})
 			for d := range deliveries {
-				pool.Enqueue(func() { c.handle(ctx, &d, handler) })
+				if ctx.Err() == nil {
+					pool.Enqueue(func() { c.handle(ctx, &d, handler) })
+				}
 			}
+			stop()
 			if ctx.Err() != nil {
 				return nil
 			}
@@ -383,6 +398,7 @@ func (c *amqpConsumer) handle(ctx context.Context, d *amqp091.Delivery, handler 
 	msg.DeliveryCount = c.deliveries.count(d)
 	result, err := handler.Handle(ctx, &msg)
 
+	var ackErr error
 	switch result {
 	case types.Nack:
 		logging.Error("rabbitmq consumer: handler nacked, requeueing",
@@ -390,18 +406,23 @@ func (c *amqpConsumer) handle(ctx context.Context, d *amqp091.Delivery, handler 
 		c.deliveries.nacked(d, msg.DeliveryCount)
 		// Shutdown skips the wait: the message is requeued at once.
 		_ = worker.Sleep(ctx, worker.RedeliveryDelay(cmp.Or(c.cfg.RetryBackoff, requeueDelayMin), requeueDelayMax, msg.DeliveryCount))
-		d.Nack(false, true)
+		ackErr = d.Nack(false, true)
 	case types.Reject:
 		// No requeue: a queue with a dead-letter exchange (x-dead-letter-exchange
 		// argument or policy) routes it there; otherwise the broker drops it.
 		c.deliveries.settled(d)
-		d.Nack(false, false)
+		ackErr = d.Nack(false, false)
 	default:
 		// Ack = processed, Ignore = discarded on purpose. Both must ack: an
 		// unacked delivery holds a prefetch slot until the channel closes,
 		// then gets requeued.
 		c.deliveries.settled(d)
-		d.Ack(false)
+		ackErr = d.Ack(false)
+	}
+	if ackErr != nil {
+		// The channel was lost: the broker redelivers the message.
+		logging.Error("rabbitmq consumer: ack failed",
+			slog.String("queue", c.cfg.Topic), slog.String("message_id", msg.Id.String()), slog.Any("error", ackErr))
 	}
 }
 

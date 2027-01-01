@@ -47,3 +47,15 @@ func TestConfigRedactsPassword(t *testing.T) {
 		}
 	}
 }
+
+func TestConfigFromRefusesURLs(t *testing.T) {
+	for _, addr := range []string{"redis://u:s3cret@cache:6379", "u:s3cret@cache:6379"} {
+		_, err := configFrom(msq.ProviderConfig{Redis: msq.RedisConnection{Addr: addr}})
+		if err == nil || strings.Contains(err.Error(), "s3cret") {
+			t.Errorf("err = %v, want a refusal without the address", err)
+		}
+	}
+	if _, err := configFrom(msq.ProviderConfig{Redis: msq.RedisConnection{Addr: "/run/redis.sock"}}); err != nil {
+		t.Errorf("unix socket: %v", err)
+	}
+}

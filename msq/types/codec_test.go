@@ -2,6 +2,7 @@ package types
 
 import (
 	"encoding/json"
+	"errors"
 	"testing"
 	"time"
 
@@ -94,5 +95,56 @@ func TestDeliveryCountNotOnWire(t *testing.T) {
 	b, _ := json.Marshal(m)
 	if got := DecodeEnvelope(b); got.DeliveryCount != 0 {
 		t.Errorf("DeliveryCount must not travel in the envelope: %s", b)
+	}
+}
+
+// Any body survives an envelope: consumers hand foreign bodies back to
+// producers when they dead-letter them.
+func TestEnvelope_RoundTripsAnyValue(t *testing.T) {
+	for _, value := range []string{`{"id":1}`, `"text"`, `null`, "not json", "", "\x00\xff{", `{"a":`, `{"a":1} trailing`, "\"\xff\""} {
+		in := &Message{Id: uuid.New(), Topic: "orders", Key: "k", Value: json.RawMessage(value), Headers: map[string]string{"tenant": "a"}}
+		body, err := EncodeEnvelope(in)
+		if err != nil {
+			t.Errorf("%q: %v", value, err)
+			continue
+		}
+		out := DecodeEnvelope(body)
+		if json.Valid([]byte(value)) {
+			if string(out.Value) != value && value != "\"\xff\"" {
+				t.Errorf("%q decoded as %q", value, out.Value)
+			}
+		} else if string(out.Value) != value {
+			t.Errorf("%q decoded as %q", value, out.Value)
+		}
+		if out.Id != in.Id || out.Key != "k" || out.Headers["tenant"] != "a" {
+			t.Errorf("%q: attributes lost: %+v", value, out)
+		}
+	}
+}
+
+// JSON values keep the format every gofi version writes, and one that cannot
+// be JSON is still an envelope for consumers that predate value_encoding.
+func TestEnvelope_Compatibility(t *testing.T) {
+	m := &Message{Id: uuid.New(), Topic: "orders", Value: json.RawMessage(`{"id":1}`)}
+	want, _ := json.Marshal(m)
+	if got, _ := EncodeEnvelope(m); string(got) != string(want) {
+		t.Errorf("wire format changed:\n%s\n%s", got, want)
+	}
+	m.Value = json.RawMessage("not json")
+	body, err := EncodeEnvelope(m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var old Message // what an older DecodeEnvelope reads
+	if err := json.Unmarshal(body, &old); err != nil || old.Id != m.Id || string(old.Value) != `"bm90IGpzb24="` {
+		t.Errorf("older consumers must read an envelope: %+v %v", old, err)
+	}
+	m.Timestamp = time.Date(10000, 1, 1, 0, 0, 0, 0, time.UTC) // not RFC 3339
+	if _, err := EncodeEnvelope(m); !errors.Is(err, ErrPermanent) {
+		t.Errorf("err = %v, want ErrPermanent", err)
+	}
+	// The marker alone does not make a foreign value base64.
+	if got := DecodeEnvelope([]byte(`{"value":{"a":1},"value_encoding":"base64"}`)); string(got.Value) != `{"a":1}` {
+		t.Errorf("Value = %s", got.Value)
 	}
 }

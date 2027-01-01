@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/joaoprofile/gofi-sdk-go/msq/types"
 	"github.com/joaoprofile/gofi-sdk-go/obs/logging"
 	amqp "github.com/rabbitmq/amqp091-go"
 	"github.com/stretchr/testify/assert"
@@ -140,4 +141,25 @@ func TestConnCloseIsIdempotentAndStopsReconnecting(t *testing.T) {
 	assert.False(t, c.IsConnected())
 	time.Sleep(50 * time.Millisecond)
 	assert.Equal(t, int32(1), d.calls.Load(), "a graceful close must not reconnect")
+}
+
+// The broker closes the channel on a message above max_message_size: only
+// that publish is permanent, the others waiting on the channel can be retried.
+func TestUnconfirmedPublish(t *testing.T) {
+	tooLarge := &amqp.Error{Code: amqp.PreconditionFailed, Reason: "PRECONDITION_FAILED - message size 20971520 is larger than configured max size 16777216"}
+	for name, tc := range map[string]struct {
+		reason    *amqp.Error
+		size      int
+		permanent bool
+	}{
+		"nack":               {nil, 10, false},
+		"too large":          {tooLarge, 20971520, true},
+		"another publish":    {tooLarge, 10, false},
+		"other precondition": {&amqp.Error{Code: amqp.PreconditionFailed, Reason: "PRECONDITION_FAILED"}, 10, false},
+	} {
+		err := unconfirmed(tc.reason, tc.size)
+		if err == nil || errors.Is(err, types.ErrPermanent) != tc.permanent {
+			t.Errorf("%s: err = %v, want permanent=%v", name, err, tc.permanent)
+		}
+	}
 }

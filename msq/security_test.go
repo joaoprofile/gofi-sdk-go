@@ -133,3 +133,13 @@ func TestReExportsHardeningAPI(t *testing.T) {
 	assert.True(t, strings.HasPrefix(msq.HeaderDLQDeliveries, "x-gofi-"))
 	assert.NotEqual(t, msq.Ignore, msq.Reject)
 }
+
+func TestProviderConfigRedactsAddressCredentials(t *testing.T) {
+	cfg := msq.ProviderConfig{Addr: "u:s3cret@nats:4222", Redis: msq.RedisConnection{Addr: "redis://u:s3cret@cache:6379"}}
+	js, err := json.Marshal(cfg)
+	require.NoError(t, err)
+	for _, out := range []string{cfg.String(), cfg.GoString(), cfg.Redis.String(), string(js)} {
+		assert.NotContains(t, out, "s3cret")
+		assert.Contains(t, out, "cache:6379")
+	}
+}

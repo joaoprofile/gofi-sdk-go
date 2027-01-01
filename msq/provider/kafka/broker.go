@@ -56,6 +56,12 @@ type Config struct {
 	// records on a leader failover.
 	Acks     string
 	ClientID string
+	// MaxMessageBytes is the largest record the producer sends, headers
+	// included; zero means 1 MiB. Raise it together with the topics'
+	// max.message.bytes when they accept larger records: a dead letter is the
+	// original plus a few headers, and one that does not fit is rejected at
+	// the delivery limit.
+	MaxMessageBytes int
 	// Topics lists topics to be created idempotently when Setup is called.
 	Topics []TopicConfig
 }
@@ -121,6 +127,12 @@ func New(cfg Config) (*Broker, error) {
 	}
 	if cfg.ClientID != "" {
 		sc.ClientID = cfg.ClientID
+	}
+	if cfg.MaxMessageBytes < 0 {
+		return nil, fmt.Errorf("kafka: invalid MaxMessageBytes %d", cfg.MaxMessageBytes)
+	}
+	if cfg.MaxMessageBytes > 0 {
+		sc.Producer.MaxMessageBytes = cfg.MaxMessageBytes
 	}
 	if err := applyDurability(sc, cfg.Acks); err != nil {
 		return nil, err
@@ -334,6 +346,17 @@ type kafkaProducer struct{ producer sarama.SyncProducer }
 
 func (p *kafkaProducer) SendMessage(_ context.Context, msg *types.Message) error {
 	_, _, err := p.producer.SendMessage(encode(msg))
+	return sendError(err)
+}
+
+// sendError marks the errors a retry cannot fix. sarama refuses a record above
+// Producer.MaxMessageBytes with a ConfigurationError, before any request, and
+// the cluster one above its own limit or malformed with a KError.
+func sendError(err error) error {
+	_, refused := errors.AsType[sarama.ConfigurationError](err)
+	if refused || errors.Is(err, sarama.ErrMessageSizeTooLarge) || errors.Is(err, sarama.ErrInvalidRecord) {
+		return fmt.Errorf("%w: %w", types.ErrPermanent, err)
+	}
 	return err
 }
 

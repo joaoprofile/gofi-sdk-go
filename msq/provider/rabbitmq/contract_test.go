@@ -255,3 +255,58 @@ func TestIntegration_QuorumDeliveryCount(t *testing.T) {
 		}
 	}
 }
+
+// A shutdown acks the message in flight: it is not delivered again after a
+// deploy, and the ones that did not start are.
+func TestIntegration_ShutdownSettlesInFlight(t *testing.T) {
+	b := itBroker(t)
+	cfg := types.ConsumeConfig{Topic: "it-stop-" + uuid.NewString()[:8], Concurrency: 1}
+	c, err := b.NewConsumer(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	p, err := b.NewProducer()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+	first, _ := types.NewMessageWithTopic(cfg.Topic, "first")
+	second, _ := types.NewMessageWithTopic(cfg.Topic, "second")
+	if err := p.SendMessagesBatch(t.Context(), []*types.Message{first, second}); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+	defer cancel()
+	var handled []uuid.UUID
+	if err := c.Consume(ctx, msq.MessageHandlerFunc(func(_ context.Context, m *types.Message) (types.Result, error) {
+		handled = append(handled, m.Id)
+		cancel()
+		time.Sleep(500 * time.Millisecond) // the shutdown starts while this runs
+		return types.Ack, nil
+	})); err != nil {
+		t.Fatal(err)
+	}
+	if len(handled) != 1 || handled[0] != first.Id {
+		t.Fatalf("handled %v, want only the first message", handled)
+	}
+
+	next, err := b.NewConsumer(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer next.Close()
+	nctx, ncancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer ncancel()
+	var redelivered []uuid.UUID
+	if err := next.Consume(nctx, msq.MessageHandlerFunc(func(_ context.Context, m *types.Message) (types.Result, error) {
+		redelivered = append(redelivered, m.Id)
+		return types.Ack, nil
+	})); err != nil {
+		t.Fatal(err)
+	}
+	if len(redelivered) != 1 || redelivered[0] != second.Id {
+		t.Errorf("after the restart got %v, want only %s", redelivered, second.Id)
+	}
+}

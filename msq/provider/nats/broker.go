@@ -1,6 +1,6 @@
 // Package nats implements port.Broker for NATS JetStream: persistent
 // subjects, durable consumer groups, explicit acks and redelivery. Messages
-// use CloudEvents binary mode and the message Id as the JetStream
+// use CloudEvents binary mode; subject and message Id form the JetStream
 // de-duplication id.
 package nats
 
@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"log/slog"
 	"math"
+	"net/url"
 	"strings"
 	"sync"
 	"time"
@@ -27,7 +28,8 @@ import (
 )
 
 // Config configures the connection and the streams created on demand.
-// Printing or logging it redacts the token and password.
+// Printing or logging it redacts the token, the password and the credentials
+// in URL.
 type Config struct {
 	// URL is one or more comma-separated server URLs (nats://host:4222).
 	URL  string
@@ -80,7 +82,11 @@ func New(cfg Config) (*Broker, error) {
 	}
 	nc, err := nats.Connect(cfg.URL, opts...)
 	if err != nil {
-		return nil, fmt.Errorf("nats: connect: %w", err)
+		// url.Error repeats the whole URL, credentials included.
+		if ue, ok := errors.AsType[*url.Error](err); ok {
+			err = ue.Err
+		}
+		return nil, fmt.Errorf("nats: connect to %s: %w", redactURLs(cfg.URL), err)
 	}
 	js, err := jetstream.New(nc)
 	if err != nil {
@@ -110,8 +116,29 @@ func (c Config) redacted() plainConfig {
 			*s = "[REDACTED]"
 		}
 	}
+	c.URL = redactURLs(c.URL)
 	c.TLS = nil // holds private keys
 	return plainConfig(c)
+}
+
+// redactURLs removes the credentials (user:password or token) of each server
+// in list. It does not parse the URLs: an invalid one may hold a secret too.
+func redactURLs(list string) string {
+	servers := strings.Split(list, ",")
+	for i, s := range servers {
+		at := strings.LastIndex(s, "@")
+		if at < 0 {
+			continue
+		}
+		scheme, _, ok := strings.Cut(s[:at], "://")
+		if ok {
+			scheme += "://"
+		} else {
+			scheme = ""
+		}
+		servers[i] = scheme + "[REDACTED]" + s[at:]
+	}
+	return strings.Join(servers, ",")
 }
 
 // Setup checks that JetStream is enabled on the server.
@@ -185,15 +212,32 @@ func (p *producer) msg(ctx context.Context, m *types.Message) (*nats.Msg, error)
 	return nm, nil
 }
 
+// dedupID scopes the Id by subject: streams de-duplicate across all of their
+// subjects, and a dead letter keeps the Id of the message it copies.
+func dedupID(m *types.Message) string { return m.Topic + "/" + m.Id.String() }
+
+// publishError marks the errors a retry cannot fix: the message exceeds the
+// server's max_payload or the stream's max_msg_size.
+func publishError(m *types.Message, err error) error {
+	apiErr, ok := errors.AsType[*jetstream.APIError](err)
+	if errors.Is(err, nats.ErrMaxPayload) || ok && apiErr.ErrorCode == errCodeMsgTooLarge {
+		err = fmt.Errorf("%w: %w", types.ErrPermanent, err)
+	}
+	return fmt.Errorf("nats producer: publish %q: %w", m.Topic, err)
+}
+
+// errCodeMsgTooLarge is JSStreamMessageExceedsMaximumErr of the server.
+const errCodeMsgTooLarge jetstream.ErrorCode = 10054
+
 // SendMessage returns once the stream stored the message; resending the same
-// Id within the duplicate window is ignored by the server.
+// Id to the same subject within the duplicate window is ignored by the server.
 func (p *producer) SendMessage(ctx context.Context, m *types.Message) error {
 	nm, err := p.msg(ctx, m)
 	if err != nil {
 		return err
 	}
-	if _, err := p.b.js.PublishMsg(ctx, nm, jetstream.WithMsgID(m.Id.String())); err != nil {
-		return fmt.Errorf("nats producer: publish %q: %w", m.Topic, err)
+	if _, err := p.b.js.PublishMsg(ctx, nm, jetstream.WithMsgID(dedupID(m))); err != nil {
+		return publishError(m, err)
 	}
 	return nil
 }
@@ -206,18 +250,18 @@ func (p *producer) SendMessagesBatch(ctx context.Context, msgs []*types.Message)
 		if err != nil {
 			return err
 		}
-		f, err := p.b.js.PublishMsgAsync(nm, jetstream.WithMsgID(m.Id.String()))
+		f, err := p.b.js.PublishMsgAsync(nm, jetstream.WithMsgID(dedupID(m)))
 		if err != nil {
-			return fmt.Errorf("nats producer: publish %q: %w", m.Topic, err)
+			return publishError(m, err)
 		}
 		futures = append(futures, f)
 	}
 	var errs []error
-	for _, f := range futures {
+	for i, f := range futures {
 		select {
 		case <-f.Ok():
 		case err := <-f.Err():
-			errs = append(errs, err)
+			errs = append(errs, publishError(msgs[i], err))
 		case <-ctx.Done():
 			return ctx.Err()
 		}
@@ -337,8 +381,9 @@ const (
 )
 
 // handle stops the lease renewal before settling, so InProgress never races
-// the ack.
+// the ack, and when the handler panics, so the message is redelivered.
 func (c *consumer) handle(ctx context.Context, jm jetstream.Msg, handler port.MessageHandler, stopLease func()) {
+	defer stopLease()
 	m := decode(jm)
 	result, err := handler.Handle(ctx, &m)
 	stopLease()

@@ -24,6 +24,7 @@ type captureBroker struct {
 	handlers chan port.MessageHandler
 	mu       sync.Mutex
 	sent     []*types.Message
+	sendErr  error // returned by SendMessage
 	batchErr error
 }
 
@@ -47,6 +48,9 @@ type captureProducer struct{ b *captureBroker }
 func (p *captureProducer) SendMessage(_ context.Context, m *types.Message) error {
 	p.b.mu.Lock()
 	defer p.b.mu.Unlock()
+	if p.b.sendErr != nil {
+		return p.b.sendErr
+	}
 	p.b.sent = append(p.b.sent, m)
 	return nil
 }

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strconv"
 	"strings"
 	"sync"
@@ -389,3 +390,98 @@ func TestConsumer_RejectDeletes(t *testing.T) {
 	})
 	assert.Equal(t, []string{"r-reject"}, f.deleted)
 }
+
+// After a Nack, acking the rest of the group would break its order: the nacked
+// message would come back after the ones it precedes.
+func TestConsumer_FIFONackHoldsBackTheGroup(t *testing.T) {
+	f := &fakeSQS{}
+	for i, group := range []string{"a", "a", "a", "b"} {
+		m := sqsMessage(t, group+strconv.Itoa(i), i)
+		m.Attributes = map[string]string{"MessageGroupId": group}
+		f.messages = append(f.messages, m)
+	}
+	c, err := newBroker(f).NewConsumer(types.ConsumeConfig{Topic: "orders.fifo", Concurrency: 4, VisibilityTimeout: time.Second})
+	require.NoError(t, err)
+	var mu sync.Mutex
+	var handled []int
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan error, 1)
+	go func() {
+		done <- c.Consume(ctx, port.MessageHandlerFunc(func(_ context.Context, m *types.Message) (types.Result, error) {
+			v, _ := types.UnpackMessage[int](m)
+			mu.Lock()
+			defer mu.Unlock()
+			handled = append(handled, *v)
+			if *v == 0 {
+				return types.Nack, nil
+			}
+			return types.Ack, nil
+		}))
+	}()
+	// All four slots are free again: nothing is left behind by the group.
+	require.Eventually(t, func() bool {
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		n := len(f.maxAsked)
+		return n > 1 && f.maxAsked[n-1] == 4 && len(f.deleted) > 0
+	}, 5*time.Second, 5*time.Millisecond)
+	f.mu.Lock()
+	renewed := len(f.renewed)
+	f.mu.Unlock()
+	time.Sleep(800 * time.Millisecond) // two renewal periods
+	cancel()
+	require.NoError(t, <-done)
+
+	assert.ElementsMatch(t, []int{0, 3}, handled, "messages behind the nacked one wait for its redelivery")
+	assert.Equal(t, []string{"b3"}, f.deleted)
+	assert.Len(t, f.renewed, renewed, "the group's leases are given up")
+}
+
+// The renewal must stop when a handler panics, or the message would stay
+// invisible until the process ends.
+func TestConsumer_PanicReleasesTheLease(t *testing.T) {
+	for _, queue := range []string{"orders", "orders.fifo"} {
+		t.Run(queue, func(t *testing.T) {
+			f := &fakeSQS{messages: []sqstypes.Message{sqsMessage(t, "r1", 1), sqsMessage(t, "r2", 2)}}
+			c, err := newBroker(f).NewConsumer(types.ConsumeConfig{Topic: queue, Concurrency: 2, VisibilityTimeout: time.Second})
+			require.NoError(t, err)
+			ctx, cancel := context.WithTimeout(t.Context(), 1200*time.Millisecond) // three renewal periods
+			defer cancel()
+			require.NoError(t, c.Consume(ctx, port.MessageHandlerFunc(func(context.Context, *types.Message) (types.Result, error) {
+				panic("boom")
+			})))
+			assert.Empty(t, f.renewed)
+			assert.Empty(t, f.deleted)
+			assert.Equal(t, int32(2), f.maxAsked[len(f.maxAsked)-1], "slots are released")
+		})
+	}
+}
+
+// A body that is not JSON can still be dead-lettered.
+func TestProducer_SendsNonJSONValues(t *testing.T) {
+	f := &fakeSQS{}
+	p, _ := newBroker(f).NewProducer()
+	m := testMessageWithTopic("orders", nil)
+	m.Value = []byte("not json")
+	require.NoError(t, p.SendMessage(t.Context(), m))
+	require.NoError(t, p.SendMessagesBatch(t.Context(), []*types.Message{m}))
+	for _, body := range []string{f.sent[0], awssdk.ToString(f.batches[0][0].MessageBody)} {
+		got := decode("orders", sqstypes.Message{Body: &body})
+		assert.Equal(t, "not json", string(got.Value))
+		assert.Equal(t, m.Id, got.Id)
+	}
+}
+
+func TestSendErrorClassification(t *testing.T) {
+	permanent := &smithyError{code: "InvalidParameterValue"}
+	assert.ErrorIs(t, sendError(fmt.Errorf("operation error SQS: %w", permanent)), types.ErrPermanent)
+	assert.ErrorIs(t, sendError(&sqstypes.InvalidMessageContents{}), types.ErrPermanent)
+	for _, transient := range []error{&smithyError{code: "RequestThrottled"}, &sqstypes.QueueDoesNotExist{}, errors.New("timeout")} {
+		assert.NotErrorIs(t, sendError(transient), types.ErrPermanent)
+	}
+}
+
+type smithyError struct{ code string }
+
+func (e *smithyError) Error() string     { return e.code }
+func (e *smithyError) ErrorCode() string { return e.code }

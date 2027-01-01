@@ -82,6 +82,10 @@ const (
 	EventConsumerRestarting  = types.EventConsumerRestarting
 )
 
+// ErrPermanent marks a send that fails because of the message itself: sending
+// it again fails the same way.
+var ErrPermanent = types.ErrPermanent
+
 // Dead-letter headers set on the copy published to ConsumeConfig.DeadLetterTopic.
 const (
 	HeaderDLQOriginalTopic = core.HeaderDLQOriginalTopic

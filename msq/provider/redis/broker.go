@@ -139,9 +139,9 @@ func (p *producer) SendMessage(ctx context.Context, msg *types.Message) error {
 	if msg.Topic == "" {
 		return fmt.Errorf("redis producer: msg.Topic (channel) must be set")
 	}
-	payload, err := json.Marshal(msg)
+	payload, err := types.EncodeEnvelope(msg)
 	if err != nil {
-		return fmt.Errorf("redis producer: marshal failed: %w", err)
+		return fmt.Errorf("redis producer: %w", err)
 	}
 	if err := p.client.Publish(ctx, msg.Topic, payload).Err(); err != nil {
 		return fmt.Errorf("redis producer: publish to %q failed: %w", msg.Topic, err)
@@ -157,9 +157,9 @@ func (p *producer) SendMessagesBatch(ctx context.Context, msgs []*types.Message)
 		if msg.Topic == "" {
 			return fmt.Errorf("redis producer batch: msg.Topic must be set for all messages")
 		}
-		payload, err := json.Marshal(msg)
+		payload, err := types.EncodeEnvelope(msg)
 		if err != nil {
-			return fmt.Errorf("redis producer batch: marshal failed: %w", err)
+			return fmt.Errorf("redis producer batch: %w", err)
 		}
 		pipe.Publish(ctx, msg.Topic, payload)
 	}

@@ -3,6 +3,7 @@ package core
 import (
 	"cmp"
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"maps"
@@ -100,7 +101,10 @@ func (p *pipeline) Handle(ctx context.Context, msg *types.Message) (types.Result
 }
 
 // settleNack decides the fate of a message the handler nacked: dead-letter it
-// (Ack), reject it once the delivery limit is reached, or keep the Nack.
+// (Ack), reject it once the delivery limit is reached, or keep the Nack. A
+// failed dead-letter publish keeps the Nack so that nothing is lost, unless
+// the copy can never be published (types.ErrPermanent): at the delivery limit
+// that message is rejected, or it would come back forever.
 func (p *pipeline) settleNack(ctx context.Context, msg *types.Message, err error, attempts int) types.Result {
 	destination := p.cfg.Topic
 	switch {
@@ -108,19 +112,26 @@ func (p *pipeline) settleNack(ctx context.Context, msg *types.Message, err error
 		if dlqErr := p.deadLetter(ctx, msg, err, attempts); dlqErr != nil {
 			logging.Error("msq: dead-letter publish failed",
 				slog.String("topic", destination), slog.String("dead_letter_topic", p.cfg.DeadLetterTopic), slog.Any("error", dlqErr))
+			if errors.Is(dlqErr, types.ErrPermanent) && p.cfg.DeliveryLimitReached(msg.DeliveryCount) {
+				return p.reject(msg, err)
+			}
 			return types.Nack
 		}
 		p.event(ctx, types.EventMessageDeadLettered, destination, msg, err)
 		return types.Ack
 	case p.cfg.DeliveryLimitReached(msg.DeliveryCount):
-		// Poison message: a redelivery would fail again. Reject hands it
-		// to the broker's own dead-letter route or drops it.
-		logging.Error("msq: delivery limit reached, rejecting message",
-			slog.String("topic", destination), slog.String("message_id", msg.Id.String()),
-			slog.Int("deliveries", msg.DeliveryCount), slog.Any("error", err))
-		return types.Reject
+		return p.reject(msg, err)
 	}
 	return types.Nack
+}
+
+// reject gives up on a poison message: a redelivery would fail again. Reject
+// hands it to the broker's own dead-letter route or drops it.
+func (p *pipeline) reject(msg *types.Message, cause error) types.Result {
+	logging.Error("msq: delivery limit reached, rejecting message",
+		slog.String("topic", p.cfg.Topic), slog.String("message_id", msg.Id.String()),
+		slog.Int("deliveries", msg.DeliveryCount), slog.Any("error", cause))
+	return types.Reject
 }
 
 func resultName(r types.Result) string {
