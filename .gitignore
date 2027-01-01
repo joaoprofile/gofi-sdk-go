@@ -4,3 +4,12 @@
 
 # Local technical specs (not published)
 spec/
+
+# Example binaries (go build in the example directory)
+/examples/iam/login/login
+/examples/msq/kafka/consumer/consumer
+/examples/msq/kafka/producer/producer
+/examples/msq/rabbitmq/consumer/consumer
+/examples/msq/rabbitmq/producer/producer
+/examples/msq/sqs/consumer/consumer
+/examples/msq/sqs/producer/producer
