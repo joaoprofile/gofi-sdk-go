@@ -45,6 +45,10 @@ func (s sessionIssuer) selectTenant(ctx context.Context, provider string, input 
 		s.denied(ctx, provider, input, err)
 		return nil, err
 	}
+	if err := s.checkTicketCutoff(ctx, input.UserID, ticket); err != nil {
+		s.denied(ctx, provider, input, err)
+		return nil, err
+	}
 	if err := s.tenant.AssertAccess(ctx, input.UserID, input.TenantID, input.Module); err != nil {
 		if !errors.Is(err, ErrTenantAccessDenied) {
 			return nil, fmt.Errorf("iam: tenant access check: %w", err)
@@ -63,8 +67,12 @@ func (s sessionIssuer) selectTenant(ctx context.Context, provider string, input 
 	}
 
 	now := time.Now()
+	// The login happened when the ticket was issued, not when it is redeemed.
 	authTime := now
-	if !input.AuthTime.IsZero() && input.AuthTime.Before(now) {
+	if !ticket.issued.IsZero() && ticket.issued.Before(now) {
+		authTime = ticket.issued
+	}
+	if !input.AuthTime.IsZero() && input.AuthTime.Before(authTime) {
 		authTime = input.AuthTime
 		if !s.cfg.sessionExpiry(now, authTime).After(now) {
 			return nil, ErrSessionExpired
@@ -100,6 +108,19 @@ func (s sessionIssuer) selectTenant(ctx context.Context, provider string, input 
 		Timestamp: now,
 	})
 	return session, nil
+}
+
+// checkTicketCutoff refuses a ticket issued before the user's RevokeAllForUser
+// cut-off: otherwise whoever holds one opens a session after a logout-all.
+func (s sessionIssuer) checkTicketCutoff(ctx context.Context, userID string, t ticketClaims) error {
+	if t.issued.IsZero() { // InsecureSkipTenantTicket
+		return nil
+	}
+	err := s.checkUserCutoff(ctx, &types.Session{UserID: userID, AuthTime: t.issued})
+	if errors.Is(err, ErrSessionRevoked) {
+		return ErrInvalidTenantTicket
+	}
+	return err
 }
 
 func (s sessionIssuer) denied(ctx context.Context, provider string, input port.SelectTenantInput, err error) {

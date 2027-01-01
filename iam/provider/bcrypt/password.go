@@ -10,7 +10,7 @@ import (
 
 const (
 	// DefaultCost is the default bcrypt cost (12). Adjust based on available hardware.
-	// Costs below 12 are rejected in production — use MinCost only in tests.
+	// Lower costs are accepted, not rejected — use MinCost only in tests.
 	DefaultCost = 12
 	MinCost     = bcrypt.MinCost
 )

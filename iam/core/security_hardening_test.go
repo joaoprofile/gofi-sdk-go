@@ -3,6 +3,7 @@ package core
 import (
 	"context"
 	"errors"
+	"fmt"
 	"testing"
 	"time"
 
@@ -217,4 +218,130 @@ func TestRefresh_KeepsExtrasSplit(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, "secret", next.SessionExtra["ext"])
 	assert.Equal(t, map[string]any{"role": "ADMIN"}, tok.issued[len(tok.issued)-1].Extra)
+}
+
+// reservingThrottler is a stubThrottler that also reserves attempts.
+type reservingThrottler struct{ stubThrottler }
+
+func (s *reservingThrottler) Release(_ context.Context, a port.LoginAttempt) error {
+	s.calls, s.attempts = append(s.calls, "release"), append(s.attempts, a)
+	return nil
+}
+
+// A database outage must not lock users out; any other error still counts,
+// since UserPorts return arbitrary errors for a wrong password.
+func TestAuthenticate_StoreOutageIsNotAFailedLogin(t *testing.T) {
+	outage := fmt.Errorf("query: %w", port.ErrUnavailable)
+	cancelled, cancel := context.WithCancel(context.Background())
+	cancel()
+	found := &types.User{ID: "u1", Active: true}
+	cases := map[string]struct {
+		ctx  context.Context
+		user *stubUserPort
+		want string
+	}{
+		"lookup outage":    {context.Background(), &stubUserPort{findErr: outage}, "release"},
+		"password outage":  {context.Background(), &stubUserPort{user: found, validateErr: outage}, "release"},
+		"generic error":    {context.Background(), &stubUserPort{findErr: errors.New("db down")}, "failure"},
+		"client hung up":   {cancelled, &stubUserPort{findErr: outage}, "failure"},
+		"wrong password":   {context.Background(), &stubUserPort{user: found, validateErr: errors.New("bad")}, "failure"},
+		"correct password": {context.Background(), &stubUserPort{user: found}, "success"},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			th := &reservingThrottler{}
+			_, err := throttledAuth(tc.user, th, &eventLog{}).Authenticate(tc.ctx, port.AuthInput{Email: "a@x.io", Password: "p"})
+			assert.Equal(t, []string{"allow", tc.want}, th.calls)
+			assert.NotEmpty(t, th.attempts[0].ID)
+			assert.Equal(t, th.attempts[0], th.attempts[1], "the reservation is settled under the same ID")
+			if tc.want == "release" {
+				assert.ErrorIs(t, err, port.ErrUnavailable)
+			}
+		})
+	}
+}
+
+// A throttler written before LoginAttempt.ID may count by the attempt itself.
+func TestAuthenticate_NonReservingThrottlerGetsNoID(t *testing.T) {
+	th := &stubThrottler{}
+	_, err := throttledAuth(&stubUserPort{findErr: port.ErrUnavailable}, th, &eventLog{}).
+		Authenticate(context.Background(), port.AuthInput{Email: "a@x.io", Password: "p"})
+	assert.ErrorIs(t, err, port.ErrUnavailable)
+	assert.Equal(t, []string{"allow"}, th.calls)
+	assert.Empty(t, th.attempts[0].ID)
+}
+
+// Sessions revoked by the previous version carry no reason: they must still be
+// treated as rotated, or the upgrade would hide the theft of their tokens.
+func TestRefresh_RevokedSessionWithoutReasonIsTreatedAsReuse(t *testing.T) {
+	ctx := context.Background()
+	sess := &cutoffSession{memSession: newMemSession()}
+	auth := cutoffAuth(sess, &stubTokenPort{accessToken: "at"}, &eventLog{})
+	login := func() *types.Session {
+		s, err := auth.SelectTenant(ctx, port.SelectTenantInput{UserID: "u1", TenantID: "t1", Ticket: testTicket("u1")})
+		require.NoError(t, err)
+		return s
+	}
+	old, current := login(), login()
+	require.NoError(t, sess.Revoke(ctx, old.ID)) // memSession records no reason
+	_, err := auth.RefreshToken(ctx, old.RefreshToken)
+	assert.ErrorIs(t, err, ErrSessionRevoked)
+	assert.True(t, sess.sessions[current.ID].Revoked)
+
+	current = login()
+	_, err = auth.RefreshToken(ctx, old.RefreshToken)
+	assert.ErrorIs(t, err, ErrSessionRevoked)
+	assert.False(t, sess.sessions[current.ID].Revoked, "older than the cut-off: cannot reach a later login")
+}
+
+// flakySession fails Save, or hangs up the client during it.
+type flakySession struct {
+	*memSession
+	onSave func() error
+}
+
+func (f *flakySession) Save(ctx context.Context, s *types.Session) error {
+	if f.onSave != nil {
+		if err := f.onSave(); err != nil {
+			return err
+		}
+	}
+	return f.memSession.Save(ctx, s)
+}
+
+func (f *flakySession) Revoke(ctx context.Context, id string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return f.memSession.Revoke(ctx, id)
+}
+
+// The old session used to be revoked first: when the save failed, the client's
+// retry with the only token it had counted as theft and ended every session.
+func TestRefresh_FailedSaveKeepsTheCurrentToken(t *testing.T) {
+	ctx := context.Background()
+	sess := &flakySession{memSession: newMemSession()}
+	auth := cutoffAuth(sess, &stubTokenPort{accessToken: "at"}, &eventLog{})
+	s, err := auth.SelectTenant(ctx, port.SelectTenantInput{UserID: "u1", TenantID: "t1", Ticket: testTicket("u1")})
+	require.NoError(t, err)
+
+	sess.onSave = func() error { return errors.New("redis down") }
+	_, err = auth.RefreshToken(ctx, s.RefreshToken)
+	require.Error(t, err)
+	sess.onSave = nil
+	_, err = auth.RefreshToken(ctx, s.RefreshToken)
+	assert.NoError(t, err, "the retry must work")
+}
+
+func TestRefresh_ClientHangingUpDoesNotStopTheRotation(t *testing.T) {
+	sess := &flakySession{memSession: newMemSession()}
+	auth := cutoffAuth(sess, &stubTokenPort{accessToken: "at"}, &eventLog{})
+	s, err := auth.SelectTenant(context.Background(), port.SelectTenantInput{UserID: "u1", TenantID: "t1", Ticket: testTicket("u1")})
+	require.NoError(t, err)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	sess.onSave = func() error { cancel(); return nil }
+	_, err = auth.RefreshToken(ctx, s.RefreshToken)
+	require.NoError(t, err)
+	assert.True(t, sess.sessions[s.ID].Revoked)
 }

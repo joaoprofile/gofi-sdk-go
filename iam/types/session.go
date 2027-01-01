@@ -2,6 +2,12 @@ package types
 
 import "time"
 
+// Values of Session.RevokeReason.
+const (
+	RevokeReasonRotation = "rotation" // replaced by a refresh
+	RevokeReasonEnded    = "ended"    // logout, logout-all or deactivated user
+)
+
 // Session represents an authenticated user session.
 // The raw RefreshToken is only populated at issuance time and must never be persisted.
 // What is persisted is the RefreshTokenHash, which is the SHA-256 of the raw token.
@@ -40,6 +46,12 @@ type Session struct {
 	Revoked   bool
 	RevokedAt *time.Time
 	RevokedBy string // "user", "admin", "system", "token_rotation"
+
+	// RevokeReason tells a rotated session from one that simply ended: only the
+	// refresh token of a rotated one is theft when it comes back. Empty (a store
+	// that does not set it, or a session revoked before the field existed) is
+	// treated as rotated.
+	RevokeReason string `json:"revoke_reason,omitempty"`
 
 	// Audit context metadata.
 	IPAddress string

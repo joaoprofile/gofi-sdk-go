@@ -19,7 +19,7 @@ import (
 type GRPCOption func(*grpcOptions)
 
 type grpcOptions struct {
-	publicPrefixes []string
+	public []string // see WithPublicMethods
 }
 
 // WithPublicReflection lets server reflection through without a token. Off by
@@ -28,15 +28,17 @@ func WithPublicReflection() GRPCOption {
 	return WithPublicMethods("/grpc.reflection.")
 }
 
-// WithPublicMethods lets full method names with any of the prefixes through
-// without a token (e.g. "/pkg.Service/Method" or "/pkg.Service/").
-func WithPublicMethods(prefixes ...string) GRPCOption {
-	return func(o *grpcOptions) { o.publicPrefixes = append(o.publicPrefixes, prefixes...) }
+// WithPublicMethods lets methods through without a token. An entry names one
+// method ("/pkg.Service/Method") or, ending in "/" or ".", everything under it
+// ("/pkg.Service/", "/pkg."). Entries that name no package or service ("", "/")
+// are ignored: they would open the whole server.
+func WithPublicMethods(methods ...string) GRPCOption {
+	return func(o *grpcOptions) { o.public = append(o.public, methods...) }
 }
 
 func newGRPCOptions(opts []GRPCOption) *grpcOptions {
 	// Health checks (Kubernetes gRPC probes) are always public.
-	o := &grpcOptions{publicPrefixes: []string{"/grpc.health.v1.Health/"}}
+	o := &grpcOptions{public: []string{"/grpc.health.v1.Health/"}}
 	for _, opt := range opts {
 		opt(o)
 	}
@@ -44,8 +46,13 @@ func newGRPCOptions(opts []GRPCOption) *grpcOptions {
 }
 
 func (o *grpcOptions) isPublic(fullMethod string) bool {
-	for _, p := range o.publicPrefixes {
-		if strings.HasPrefix(fullMethod, p) {
+	for _, m := range o.public {
+		if strings.Trim(m, "/.") == "" {
+			continue
+		}
+		// Only a complete name segment is a prefix: ".../Get" must not open ".../GetSecret".
+		prefix := strings.HasSuffix(m, "/") || strings.HasSuffix(m, ".")
+		if fullMethod == m || prefix && strings.HasPrefix(fullMethod, m) {
 			return true
 		}
 	}

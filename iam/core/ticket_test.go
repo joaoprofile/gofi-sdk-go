@@ -2,7 +2,9 @@ package core
 
 import (
 	"context"
+	"encoding/base64"
 	"errors"
+	"strconv"
 	"testing"
 	"time"
 
@@ -211,4 +213,26 @@ func TestIDPService_CallbackReturnsUserIDAndTicket(t *testing.T) {
 	assert.ErrorIs(t, err, ErrInvalidTenantTicket)
 	_, err = svc.SelectTenant(context.Background(), port.SelectTenantInput{UserID: "u1", TenantID: "t1", Ticket: testTicket("u1")})
 	assert.ErrorIs(t, err, ErrInvalidTenantTicket, "a local-login ticket is not valid for an IDP flow")
+}
+
+// During a rolling deploy tickets of the previous version, without the login
+// time, stay valid; a revocation in the second they were issued covers them.
+func TestTenantTicket_PreviousVersion(t *testing.T) {
+	now := time.Now()
+	payload := base64.RawURLEncoding.EncodeToString([]byte(strconv.FormatInt(now.Add(tenantTicketTTL).Unix(), 10) + "|JTI|local|u1"))
+	legacy := payload + "." + ticketMAC(ticketKey, payload)
+	got, err := verifyTenantTicket(ticketKey, legacy, "local", "u1", now)
+	require.NoError(t, err)
+	assert.Equal(t, now.Unix(), got.issued.Unix())
+	assert.False(t, got.issued.After(now))
+
+	current, err := verifyTenantTicket(ticketKey, signTenantTicket(ticketKey, "local", "u1", now), "local", "u1", now)
+	require.NoError(t, err)
+	assert.True(t, current.issued.Equal(now))
+
+	ctx := context.Background()
+	sess := &cutoffSession{memSession: newMemSession(), cutoff: now}
+	auth := cutoffAuth(sess, &stubTokenPort{accessToken: "at"}, &eventLog{})
+	_, err = auth.SelectTenant(ctx, port.SelectTenantInput{UserID: "u1", TenantID: "t1", Ticket: legacy})
+	assert.ErrorIs(t, err, ErrInvalidTenantTicket)
 }

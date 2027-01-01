@@ -60,44 +60,35 @@ func (p *Provider) Save(_ context.Context, session *types.Session) error {
 // Get retrieves a session by ID. Checks TTL if the provider was created with TTL enabled.
 func (p *Provider) Get(_ context.Context, sessionID string) (*types.Session, error) {
 	p.mu.RLock()
+	defer p.mu.RUnlock()
 	s, ok := p.sessions[sessionID]
-	p.mu.RUnlock()
-
 	if !ok {
 		return nil, core.ErrSessionNotFound
 	}
-
+	// The GC removes the expired session.
 	if p.withTTL && time.Now().After(s.ExpiresAt) && !s.Revoked {
-		p.mu.Lock()
-		delete(p.sessions, sessionID)
-		p.mu.Unlock()
 		return nil, core.ErrSessionNotFound
 	}
 
-	// Returns a copy for immutability.
+	// Copied under the lock: Revoke changes the stored session in place.
 	copy := *s
 	return &copy, nil
 }
 
-// Revoke invalidates a session by marking it as revoked.
+// Revoke invalidates a session by marking it as revoked. An already revoked
+// session keeps its original revocation.
 func (p *Provider) Revoke(_ context.Context, sessionID string) error {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-
-	s, ok := p.sessions[sessionID]
-	if !ok {
-		return core.ErrSessionNotFound
-	}
-
-	now := time.Now()
-	s.Revoked = true
-	s.RevokedAt = &now
-	s.RevokedBy = "user"
-	return nil
+	_, err := p.revoke(sessionID, "user", types.RevokeReasonEnded)
+	return err
 }
 
-// RevokeIfActive revokes the session unless it is already revoked.
+// RevokeIfActive revokes the session being rotated unless it is already revoked.
 func (p *Provider) RevokeIfActive(_ context.Context, sessionID string) (bool, error) {
+	return p.revoke(sessionID, "token_rotation", types.RevokeReasonRotation)
+}
+
+// revoke reports false when the session was already revoked.
+func (p *Provider) revoke(sessionID, by, reason string) (bool, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
@@ -109,9 +100,7 @@ func (p *Provider) RevokeIfActive(_ context.Context, sessionID string) (bool, er
 		return false, nil
 	}
 	now := time.Now()
-	s.Revoked = true
-	s.RevokedAt = &now
-	s.RevokedBy = "user"
+	s.Revoked, s.RevokedAt, s.RevokedBy, s.RevokeReason = true, &now, by, reason
 	return true, nil
 }
 
@@ -125,9 +114,7 @@ func (p *Provider) RevokeAllForUser(_ context.Context, userID string) error {
 	p.revokedBefore[userID] = now
 	for _, s := range p.sessions {
 		if s.UserID == userID && !s.Revoked {
-			s.Revoked = true
-			s.RevokedAt = &now
-			s.RevokedBy = "system"
+			s.Revoked, s.RevokedAt, s.RevokedBy, s.RevokeReason = true, &now, "system", types.RevokeReasonEnded
 		}
 	}
 	return nil

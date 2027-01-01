@@ -27,6 +27,7 @@ func TestJWK_RSARejectsWeakKeys(t *testing.T) {
 		"even exponent":      {Kty: "RSA", N: n, E: b64([]byte{1, 0, 0})},
 		"overflowing length": {Kty: "RSA", N: n, E: b64([]byte{1, 0, 0, 0, 0, 0, 0, 0, 1})},
 		"empty exponent":     {Kty: "RSA", N: n, E: ""},
+		"oversized modulus":  {Kty: "RSA", N: b64(append([]byte{1}, make([]byte, MaxRSABits/8)...)), E: "AQAB"},
 	}
 	for name, k := range cases {
 		if _, err := k.rsaPublicKey(); err == nil {

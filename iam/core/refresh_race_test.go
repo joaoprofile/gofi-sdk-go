@@ -26,4 +26,7 @@ func TestRefreshToken_LosingConcurrentRotationFails(t *testing.T) {
 	auth.(*localAuth).session = racedSession{sess}
 	_, err = auth.RefreshToken(context.Background(), session.RefreshToken)
 	assert.ErrorIs(t, err, ErrSessionRevoked)
+	list, err := sess.ListByUser(context.Background(), "u1")
+	require.NoError(t, err)
+	assert.Len(t, list, 1, "the loser leaves no live session behind")
 }

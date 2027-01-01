@@ -8,13 +8,16 @@ import (
 	"context"
 	"crypto/hmac"
 	"crypto/sha256"
+	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	iamconfig "github.com/joaoprofile/gofi-sdk-go/iam/config"
 	"github.com/joaoprofile/gofi-sdk-go/iam/core"
 	"github.com/joaoprofile/gofi-sdk-go/iam/port"
 	"github.com/joaoprofile/gofi-sdk-go/iam/provider/google"
+	"github.com/joaoprofile/gofi-sdk-go/iam/provider/jwks"
 	jwtprovider "github.com/joaoprofile/gofi-sdk-go/iam/provider/jwt"
 	"github.com/joaoprofile/gofi-sdk-go/iam/provider/memory"
 	"github.com/joaoprofile/gofi-sdk-go/iam/provider/microsoft"
@@ -88,6 +91,11 @@ func New(cfg Config) (*core.IAMService, error) {
 	}), nil
 }
 
+// ErrInvalidRedisAddr is returned by NewDefault when RedisAddr is a URL or
+// holds credentials; the message does not repeat it. The Redis client would
+// put the address, password included, in its errors and logs.
+var ErrInvalidRedisAddr = errors.New("iam: RedisAddr must be host:port, without scheme or credentials")
+
 // NewDefault builds an IAMService with built-in providers from DefaultConfig.
 // Sessions, login throttling and single-use tenant tickets live in Redis when
 // RedisAddr is configured (one shared client), in memory otherwise.
@@ -98,6 +106,9 @@ func NewDefault(cfg DefaultConfig) (*core.IAMService, error) {
 	}
 	sec.ApplyDefaults()
 
+	if a := cfg.RedisAddr; strings.Contains(a, "://") || strings.Contains(a, "@") && !strings.HasPrefix(a, "/") {
+		return nil, ErrInvalidRedisAddr
+	}
 	stores := defaultStores(cfg)
 
 	// JWT token provider (see previousKeys for rotation).
@@ -208,22 +219,33 @@ func validate(cfg Config) error {
 
 // buildIDPProvider builds the IDPAuthPort corresponding to the given IDPConfig.
 func buildIDPProvider(cfg IDPConfig) (port.IDPAuthPort, error) {
+	if err := checkIDPFields(cfg); err != nil {
+		return nil, err
+	}
 	switch cfg.Provider {
 	case "google":
 		return google.New(google.Config{
 			ClientID:     cfg.ClientID,
 			ClientSecret: cfg.ClientSecret,
 			RedirectURI:  cfg.RedirectURI,
+			ExtraScopes:  cfg.Scopes,
+			HostedDomain: cfg.HostedDomain,
 		}), nil
 	case "microsoft":
 		return microsoft.New(microsoft.Config{
-			ClientID:     cfg.ClientID,
-			ClientSecret: cfg.ClientSecret,
-			RedirectURI:  cfg.RedirectURI,
+			ClientID:       cfg.ClientID,
+			ClientSecret:   cfg.ClientSecret,
+			RedirectURI:    cfg.RedirectURI,
+			ExtraScopes:    cfg.Scopes,
+			TenantID:       cfg.TenantID,
+			AllowedTenants: cfg.AllowedTenants,
 		}), nil
 	case "oidc":
 		if cfg.IssuerURL == "" {
 			return nil, fmt.Errorf("IssuerURL is required for oidc provider")
+		}
+		if err := jwks.RequireHTTPS(cfg.IssuerURL); err != nil {
+			return nil, err
 		}
 		return oidc.New("oidc", oidc.Config{
 			IssuerURL:    cfg.IssuerURL,
@@ -235,6 +257,26 @@ func buildIDPProvider(cfg IDPConfig) (port.IDPAuthPort, error) {
 	default:
 		return nil, fmt.Errorf("unknown IDP provider: %s", cfg.Provider)
 	}
+}
+
+// checkIDPFields refuses settings the provider would ignore, so a login meant to
+// be restricted does not start open to everyone.
+func checkIDPFields(cfg IDPConfig) error {
+	for _, f := range []struct {
+		name     string
+		set      bool
+		provider string // the only provider that honours it
+	}{
+		{"IssuerURL", cfg.IssuerURL != "", "oidc"},
+		{"TenantID", cfg.TenantID != "", "microsoft"},
+		{"AllowedTenants", len(cfg.AllowedTenants) > 0, "microsoft"},
+		{"HostedDomain", cfg.HostedDomain != "", "google"},
+	} {
+		if f.set && cfg.Provider != f.provider {
+			return fmt.Errorf("%s is only supported by the %s provider", f.name, f.provider)
+		}
+	}
+	return nil
 }
 
 // withTicketSecret derives the ticket key from the JWT secret without mutating the caller's config.

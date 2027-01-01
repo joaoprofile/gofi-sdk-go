@@ -214,3 +214,66 @@ func TestCache_PlainHTTPIsRejected(t *testing.T) {
 		t.Fatalf("err=%v, want ErrInsecureEndpoint", err)
 	}
 }
+
+// An issuer that is down or hanging made every verification wait for its own
+// refetch, although the cached key was good.
+func TestJWKSCache_StaleKeyDoesNotStallWhenIssuerIsDown(t *testing.T) {
+	_, set := generateRSAKey(t)
+	srv := newJWKSServer(t, set)
+	c := NewCache(time.Hour)
+	ctx := context.Background()
+	if _, err := c.GetKey(ctx, srv.Client(), srv.URL, "key1"); err != nil {
+		t.Fatal(err)
+	}
+	c.fetchedAt = time.Now().Add(-2 * time.Hour)
+	srv.status.Store(http.StatusServiceUnavailable)
+	srv.delay = 2 * time.Second
+
+	start := time.Now()
+	for range 5 {
+		if _, err := c.GetKey(ctx, srv.Client(), srv.URL, "key1"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if took := time.Since(start); took > 1900*time.Millisecond {
+		t.Errorf("5 lookups took %v, want at most one short wait", took)
+	}
+	if n := srv.hits.Load(); n != 2 {
+		t.Errorf("fetches=%d, want the first one and one refetch", n)
+	}
+}
+
+// Once the key set expired, a key the issuer withdrew must not be used again.
+func TestJWKSCache_ExpiredSetIsRefetchedBeforeUse(t *testing.T) {
+	_, set := generateRSAKey(t)
+	srv := newJWKSServer(t, set)
+	c := NewCache(time.Hour)
+	ctx := context.Background()
+	if _, err := c.GetKey(ctx, srv.Client(), srv.URL, "key1"); err != nil {
+		t.Fatal(err)
+	}
+	c.fetchedAt = time.Now().Add(-2 * time.Hour)
+	srv.body.Store(strings.Replace(set, `"key1"`, `"key2"`, 1))
+	if _, err := c.GetKey(ctx, srv.Client(), srv.URL, "key1"); !errors.Is(err, ErrKeyNotFound) {
+		t.Fatalf("err=%v, want the withdrawn key refused", err)
+	}
+}
+
+// Attack: unknown kids while the issuer is failing each started a request.
+func TestJWKSCache_UnknownKidBacksOffAfterAFailure(t *testing.T) {
+	_, set := generateRSAKey(t)
+	srv := newJWKSServer(t, set)
+	c := NewCache(time.Hour)
+	ctx := context.Background()
+	if _, err := c.GetKey(ctx, srv.Client(), srv.URL, "key1"); err != nil {
+		t.Fatal(err)
+	}
+	c.fetchedAt = time.Now().Add(-2 * minRefresh)
+	srv.status.Store(http.StatusServiceUnavailable)
+	for i := range 5 {
+		_, _ = c.GetKey(ctx, srv.Client(), srv.URL, fmt.Sprint("random-", i))
+	}
+	if n := srv.hits.Load(); n != 2 {
+		t.Fatalf("fetches=%d, want the first one and one refetch", n)
+	}
+}

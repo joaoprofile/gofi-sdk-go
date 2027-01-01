@@ -24,7 +24,7 @@ const DefaultCacheTTL = time.Hour
 
 // minRefresh bounds refetches for unknown kids, so tokens with random kids
 // cannot turn every verification into a JWKS request.
-const minRefresh = 30 * time.Second
+const minRefresh = flight.RetryAfter
 
 // ErrInsecureEndpoint is returned for an endpoint that is not https (plain
 // http is accepted only on loopback, for tests).
@@ -68,6 +68,8 @@ type Cache struct {
 	mu        sync.RWMutex
 	keys      []cachedKey
 	fetchedAt time.Time
+	triedAt   time.Time // last attempt since fetchedAt; zero when there was none
+	failedAt  time.Time // last failed attempt
 	flight    flight.Group
 }
 
@@ -80,20 +82,26 @@ func NewCache(ttl time.Duration) *Cache {
 }
 
 // GetKey returns the key for kid (an empty kid matches the first key),
-// fetching the set when it is stale or the kid is unknown.
+// fetching the set when it is stale or the kid is unknown. A stale key is still
+// returned while the refetch is slow or failing.
 func (c *Cache) GetKey(ctx context.Context, client *http.Client, jwksURL, kid string) (any, error) {
-	key, age := c.lookup(kid)
-	fresh := age < c.ttl
-	if key != nil && fresh {
+	key, refetch := c.lookup(kid)
+	if !refetch {
+		if key == nil {
+			return nil, fmt.Errorf("%w: %q", ErrKeyNotFound, kid)
+		}
 		return key, nil
 	}
-	if fresh && age < minRefresh {
-		return nil, fmt.Errorf("%w: %q", ErrKeyNotFound, kid)
-	}
 
-	// Refetch; on failure the previous keys stay in use.
-	err := c.flight.Do(ctx, func(fctx context.Context) error { return c.fetch(fctx, client, jwksURL) })
-	if key, _ = c.lookup(kid); key != nil {
+	wait := ctx
+	if key != nil {
+		var cancel context.CancelFunc
+		wait, cancel = context.WithTimeout(ctx, flight.StaleWait)
+		defer cancel()
+	}
+	// On failure the previous keys stay in use.
+	err := c.refetch(wait, client, jwksURL)
+	if key := c.key(kid); key != nil {
 		return key, nil
 	}
 	if err != nil {
@@ -104,7 +112,7 @@ func (c *Cache) GetKey(ctx context.Context, client *http.Client, jwksURL, kid st
 
 // Refresh fetches the set now and reports how many usable keys it has.
 func (c *Cache) Refresh(ctx context.Context, client *http.Client, jwksURL string) (int, error) {
-	if err := c.flight.Do(ctx, func(fctx context.Context) error { return c.fetch(fctx, client, jwksURL) }); err != nil {
+	if err := c.refetch(ctx, client, jwksURL); err != nil {
 		return 0, err
 	}
 	c.mu.RLock()
@@ -112,11 +120,43 @@ func (c *Cache) Refresh(ctx context.Context, client *http.Client, jwksURL string
 	return len(c.keys), nil
 }
 
-// lookup returns the key for kid and the age of the cached set.
-func (c *Cache) lookup(kid string) (any, time.Duration) {
+// lookup returns the key for kid, if known, and whether the caller should
+// refetch the set. Of several callers holding a stale key only one is told to.
+func (c *Cache) lookup(kid string) (key any, refetch bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	key, age := c.findKey(kid), time.Since(c.fetchedAt)
+	switch {
+	case key != nil && age < c.ttl:
+		return key, false
+	case key != nil && time.Since(c.triedAt) < flight.RetryAfter:
+		return key, false // another caller is fetching, or just failed to
+	case key == nil && age < min(c.ttl, minRefresh):
+		return nil, false
+	case key == nil && len(c.keys) > 0 && time.Since(c.failedAt) < minRefresh:
+		return nil, false
+	}
+	c.triedAt = time.Now()
+	return key, true
+}
+
+func (c *Cache) key(kid string) any {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
-	return c.findKey(kid), time.Since(c.fetchedAt)
+	return c.findKey(kid)
+}
+
+// refetch runs one shared fetch and records a failure for the back-off.
+func (c *Cache) refetch(ctx context.Context, client *http.Client, jwksURL string) error {
+	return c.flight.Do(ctx, func(fctx context.Context) error {
+		err := c.fetch(fctx, client, jwksURL)
+		if err != nil {
+			c.mu.Lock()
+			c.failedAt = time.Now()
+			c.mu.Unlock()
+		}
+		return err
+	})
 }
 
 func (c *Cache) findKey(kid string) any {
@@ -169,7 +209,7 @@ func (c *Cache) fetch(ctx context.Context, client *http.Client, jwksURL string) 
 
 	c.mu.Lock()
 	c.keys = parsed
-	c.fetchedAt = time.Now()
+	c.fetchedAt, c.triedAt, c.failedAt = time.Now(), time.Time{}, time.Time{}
 	c.mu.Unlock()
 
 	return nil

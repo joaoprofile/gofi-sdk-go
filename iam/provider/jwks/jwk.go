@@ -13,6 +13,11 @@ import (
 // MinRSABits rejects JWKS keys below the NIST minimum for signatures.
 const MinRSABits = 2048
 
+// MaxRSABits is the limit crypto/tls uses. The cost of a verification grows with
+// the square of the size and cannot be cancelled: a publisher with a 262144-bit
+// key would burn seconds of CPU per token.
+const MaxRSABits = 8192
+
 // jwkKey represents a key in JWK (JSON Web Key) format.
 type jwkKey struct {
 	Kty string `json:"kty"`
@@ -51,6 +56,9 @@ func (k *jwkKey) rsaPublicKey() (*rsa.PublicKey, error) {
 	n := new(big.Int).SetBytes(nBytes)
 	if n.BitLen() < MinRSABits {
 		return nil, fmt.Errorf("RSA key too small: %d bits", n.BitLen())
+	}
+	if n.BitLen() > MaxRSABits {
+		return nil, fmt.Errorf("RSA key too large: %d bits", n.BitLen())
 	}
 	// Bounded before accumulating so a long exponent cannot overflow int.
 	if len(eBytes) == 0 || len(eBytes) > 4 {

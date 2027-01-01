@@ -2,6 +2,7 @@ package core
 
 import (
 	"context"
+	"crypto/rand"
 	"crypto/subtle"
 	"errors"
 	"fmt"
@@ -81,17 +82,28 @@ func (a *localAuth) Authenticate(ctx context.Context, input port.AuthInput) (*po
 		return nil, ErrLoginPortsRequired
 	}
 	attempt := port.LoginAttempt{Email: normalizeEmail(input.Email), IPAddress: input.IPAddress}
+	// Only for throttlers that reserve: one written before ID existed may use the
+	// attempt itself as a counter key.
+	if _, ok := a.throttle.(port.LoginReleaser); ok {
+		attempt.ID = rand.Text()
+	}
 	// Before any lookup or hashing, so a locked-out guesser costs almost nothing.
 	if err := a.allowLogin(ctx, attempt); err != nil {
 		return nil, err
 	}
 	user, err := a.user.FindByEmail(ctx, input.Email)
+	if noVerdict(ctx, err) {
+		return nil, a.loginUnavailable(ctx, attempt, "", err)
+	}
 	if err != nil || user == nil {
 		// Same error and similar latency as a wrong password, to prevent user enumeration.
 		a.dummyPasswordCheck(ctx, input.Password)
 		return nil, a.loginFailed(ctx, attempt, "", ErrInvalidCredentials)
 	}
 	if err := a.user.ValidatePassword(ctx, user.ID, input.Password); err != nil {
+		if noVerdict(ctx, err) {
+			return nil, a.loginUnavailable(ctx, attempt, user.ID, err)
+		}
 		return nil, a.loginFailed(ctx, attempt, user.ID, ErrInvalidCredentials)
 	}
 	a.loginSucceeded(ctx, attempt)
@@ -154,6 +166,42 @@ func (a *localAuth) allowLogin(ctx context.Context, at port.LoginAttempt) error 
 	return fmt.Errorf("iam: login throttler: %w", err)
 }
 
+// settleTimeout bounds the store writes that follow a decision already taken.
+const settleTimeout = 5 * time.Second
+
+// settle returns a ctx for writes that must happen whatever the client does: a
+// client can cancel the request ctx and still read the response (HTTP/1.1
+// half-close), which would otherwise skip the recording of a failed login.
+func settle(ctx context.Context) (context.Context, context.CancelFunc) {
+	return context.WithTimeout(context.WithoutCancel(ctx), settleTimeout)
+}
+
+// noVerdict reports a store outage, which is not counted as a failed login.
+// With a cancelled ctx the client may have caused the error itself, so it counts.
+func noVerdict(ctx context.Context, err error) bool {
+	return errors.Is(err, port.ErrUnavailable) && ctx.Err() == nil
+}
+
+// loginUnavailable gives the reserved attempt back and returns cause.
+func (a *localAuth) loginUnavailable(ctx context.Context, at port.LoginAttempt, userID string, cause error) error {
+	ev := types.IAMEvent{
+		Type:      types.EventLoginFailed,
+		UserID:    userID,
+		IPAddress: at.IPAddress,
+		Timestamp: time.Now(),
+		Error:     cause,
+	}
+	if r, ok := a.throttle.(port.LoginReleaser); ok {
+		sctx, cancel := settle(ctx)
+		defer cancel()
+		if err := r.Release(sctx, at); err != nil {
+			ev.Extra = map[string]any{"throttler_error": err.Error()}
+		}
+	}
+	a.emit(ctx, ev)
+	return fmt.Errorf("iam: login: %w", cause)
+}
+
 // loginFailed records the failure with the throttler and returns cause.
 func (a *localAuth) loginFailed(ctx context.Context, at port.LoginAttempt, userID string, cause error) error {
 	ev := types.IAMEvent{
@@ -164,7 +212,9 @@ func (a *localAuth) loginFailed(ctx context.Context, at port.LoginAttempt, userI
 		Error:     cause,
 	}
 	if a.throttle != nil {
-		if err := a.throttle.Failure(ctx, at); err != nil {
+		sctx, cancel := settle(ctx)
+		defer cancel()
+		if err := a.throttle.Failure(sctx, at); err != nil {
 			ev.Extra = map[string]any{"throttler_error": err.Error()}
 		}
 	}
@@ -177,7 +227,9 @@ func (a *localAuth) loginSucceeded(ctx context.Context, at port.LoginAttempt) {
 	if a.throttle == nil {
 		return
 	}
-	if err := a.throttle.Success(ctx, at); err != nil {
+	sctx, cancel := settle(ctx)
+	defer cancel()
+	if err := a.throttle.Success(sctx, at); err != nil {
 		a.emit(ctx, types.IAMEvent{
 			Type:      types.EventLoginThrottled,
 			IPAddress: at.IPAddress,
@@ -207,7 +259,8 @@ func (a *localAuth) Logout(ctx context.Context, sessionID string) error {
 
 // RefreshToken renews the access token with mandatory rotation.
 // Presenting an already-rotated refresh token is treated as theft and revokes
-// every session of the user; the user and tenant access are re-checked.
+// every session of the user; the token of a session that ended (logout) is
+// only refused. The user and tenant access are re-checked.
 func (a *localAuth) RefreshToken(ctx context.Context, refreshToken string) (*types.Session, error) {
 	if a.user == nil || a.tenant == nil {
 		return nil, ErrLoginPortsRequired
@@ -221,21 +274,16 @@ func (a *localAuth) RefreshToken(ctx context.Context, refreshToken string) (*typ
 		return nil, err
 	}
 
-	// Resolved before revoking so a tenant lookup failure keeps the current session usable.
+	// Resolved before rotating so a tenant lookup failure keeps the current session usable.
 	tenants, err := a.tenant.ListUserTenants(ctx, existing.UserID)
 	if err != nil {
-		return nil, err
-	}
-
-	// Revoke the current session — mandatory rotation, atomic when the store supports it.
-	if err := a.revokeForRotation(ctx, existing); err != nil {
 		return nil, err
 	}
 
 	now := time.Now()
 	seed := *existing
 	seed.AuthTime = sessionAuthTime(existing)
-	newSession, err := a.issue(ctx, &seed, rolesForTenant(tenants, existing.TenantID), now)
+	newSession, err := a.rotate(ctx, existing, &seed, rolesForTenant(tenants, existing.TenantID), now)
 	if err != nil {
 		return nil, err
 	}
@@ -250,6 +298,24 @@ func (a *localAuth) RefreshToken(ctx context.Context, refreshToken string) (*typ
 	})
 
 	return newSession, nil
+}
+
+// rotate saves the new session before revoking the old one. In the other order a
+// failed save leaves the client with only the revoked token, and its retry looks
+// like theft.
+func (a *localAuth) rotate(ctx context.Context, old, seed *types.Session, roles []string, now time.Time) (*types.Session, error) {
+	next, err := a.issue(ctx, seed, roles, now)
+	if err != nil {
+		return nil, err
+	}
+	sctx, cancel := settle(ctx)
+	defer cancel()
+	if err := a.revokeForRotation(sctx, old); err != nil {
+		// Nobody has the tokens of next; revoking it only keeps the session list clean.
+		_ = a.session.Revoke(sctx, next.ID)
+		return nil, err
+	}
+	return next, nil
 }
 
 // refreshable loads the session of refreshToken and checks it may be rotated.
@@ -281,9 +347,8 @@ func (a *localAuth) refreshable(ctx context.Context, refreshToken string) (*type
 		return nil, ErrTokenInvalid
 	}
 
-	// The genuine token of a rotated session came back: possible token theft.
 	if existing.Revoked {
-		return nil, a.revokeAllOnReuse(ctx, existing)
+		return nil, a.revokedToken(ctx, existing)
 	}
 
 	now := time.Now()
@@ -296,10 +361,31 @@ func (a *localAuth) refreshable(ctx context.Context, refreshToken string) (*type
 	return existing, nil
 }
 
+// revokedToken handles the genuine refresh token of a revoked session. Only a
+// rotated one is possible theft: a device that missed a logout also comes back
+// with its old token, and must not end the sessions opened since.
+func (a *localAuth) revokedToken(ctx context.Context, s *types.Session) error {
+	// Every session of a login before the cut-off is already refused, so there is
+	// nothing left to revoke and a replay cannot reach newer logins.
+	if s.RevokeReason == types.RevokeReasonEnded || errors.Is(a.checkUserCutoff(ctx, s), ErrSessionRevoked) {
+		a.emit(ctx, types.IAMEvent{
+			Type:      types.EventTokenRefreshFailed,
+			UserID:    s.UserID,
+			SessionID: s.ID,
+			Timestamp: time.Now(),
+			Error:     ErrSessionRevoked,
+		})
+		return ErrSessionRevoked
+	}
+	return a.revokeAllOnReuse(ctx, s)
+}
+
 // revokeAllOnReuse revokes every session of the user after a refresh token
 // reuse; a failure is returned wrapped in ErrSessionRevoked, never swallowed.
 func (a *localAuth) revokeAllOnReuse(ctx context.Context, s *types.Session) error {
-	err := a.session.RevokeAllForUser(ctx, s.UserID)
+	sctx, cancel := settle(ctx)
+	defer cancel()
+	err := a.session.RevokeAllForUser(sctx, s.UserID)
 	a.suspicious(ctx, s, "refresh_token_reuse", err)
 	if err != nil {
 		return fmt.Errorf("%w: revoking all sessions of the user: %w", ErrSessionRevoked, err)
@@ -363,7 +449,9 @@ func (a *localAuth) revalidate(ctx context.Context, s *types.Session) error {
 	}
 	if user == nil || !user.Active {
 		err := ErrAccountInactive
-		if revokeErr := a.session.Revoke(ctx, s.ID); revokeErr != nil {
+		sctx, cancel := settle(ctx)
+		defer cancel()
+		if revokeErr := a.session.Revoke(sctx, s.ID); revokeErr != nil {
 			err = errors.Join(ErrAccountInactive, revokeErr)
 		}
 		a.emit(ctx, types.IAMEvent{

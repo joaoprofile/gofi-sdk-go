@@ -2,6 +2,8 @@ package memory
 
 import (
 	"context"
+	"fmt"
+	"sync"
 	"testing"
 	"time"
 
@@ -34,5 +36,40 @@ func TestRevoke_KeepsHashAndAuthTimeForReuseDetection(t *testing.T) {
 	s, err := p.Get(ctx, "s1")
 	if err != nil || !s.Revoked || s.RefreshTokenHash != "h" || !s.AuthTime.Equal(auth) {
 		t.Fatalf("revoked record lost fields: %v %+v", err, s)
+	}
+}
+
+// Revoke changes the stored session in place while Get copied it unlocked (run with -race).
+func TestGet_ConcurrentWithRevoke(t *testing.T) {
+	ctx := context.Background()
+	p := NewTestProvider()
+	var wg sync.WaitGroup
+	for i := range 200 {
+		id := fmt.Sprint(i)
+		_ = p.Save(ctx, &types.Session{ID: id, UserID: "u1", ExpiresAt: time.Now().Add(time.Hour)})
+		for range 4 {
+			wg.Go(func() { _, _ = p.Get(ctx, id) })
+		}
+		wg.Go(func() { _ = p.Revoke(ctx, id) })
+	}
+	wg.Wait()
+}
+
+func TestRevoke_RecordsTheReasonOnce(t *testing.T) {
+	ctx := context.Background()
+	p := NewTestProvider()
+	for _, id := range []string{"rotated", "ended", "all"} {
+		_ = p.Save(ctx, &types.Session{ID: id, UserID: "u1", ExpiresAt: time.Now().Add(time.Hour)})
+	}
+	_, _ = p.RevokeIfActive(ctx, "rotated")
+	_ = p.Revoke(ctx, "rotated") // must not hide the rotation
+	_ = p.Revoke(ctx, "ended")
+	_ = p.RevokeAllForUser(ctx, "u1")
+	for id, want := range map[string]string{
+		"rotated": types.RevokeReasonRotation, "ended": types.RevokeReasonEnded, "all": types.RevokeReasonEnded,
+	} {
+		if s, err := p.Get(ctx, id); err != nil || s.RevokeReason != want {
+			t.Errorf("%s: err=%v reason=%q, want %q", id, err, s.RevokeReason, want)
+		}
 	}
 }

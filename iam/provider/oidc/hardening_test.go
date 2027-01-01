@@ -181,3 +181,71 @@ func TestNew_ClockSkewDefaultAndCap(t *testing.T) {
 		t.Errorf("capped=%v, want %v", got, core.MaxClockSkew)
 	}
 }
+
+// Every user without a usable sub used to get the same empty ExternalID.
+func TestValidateIDToken_RequiresStringSub(t *testing.T) {
+	for name, sub := range map[string]any{"missing": nil, "empty": "", "number": 42} {
+		t.Run(name, func(t *testing.T) {
+			srv := newJWKSServer(t, "")
+			claims := gojwt.MapClaims{"iss": srv.URL, "aud": "client1", "nonce": testNonce, "exp": time.Now().Add(time.Hour).Unix()}
+			if sub != nil {
+				claims["sub"] = sub
+			}
+			idToken, set := signClaims(t, claims)
+			srv.body.Store(set)
+			p := New("test", Config{IssuerURL: srv.URL, ClientID: "client1", HTTPClient: srv.Client()})
+			if _, err := p.validateIDToken(context.Background(), &discoveryDoc{JWKSURI: srv.URL}, idToken, testNonce); !errors.Is(err, ErrMissingSubject) {
+				t.Fatalf("err=%v, want ErrMissingSubject", err)
+			}
+		})
+	}
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+// Attack: over plain http whoever is on the path picks the token endpoint and the keys.
+func TestGetDiscovery_RejectsPlainHTTPIssuer(t *testing.T) {
+	client := &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+		rec := httptest.NewRecorder()
+		fmt.Fprint(rec, `{"issuer":"http://idp.example","token_endpoint":"https://evil.example/token","jwks_uri":"https://evil.example/jwks"}`)
+		return rec.Result(), nil
+	})}
+	if _, err := buildProvider(t, "http://idp.example", client).getDiscovery(context.Background()); !errors.Is(err, ErrInsecureEndpoint) {
+		t.Fatalf("err=%v, want ErrInsecureEndpoint", err)
+	}
+}
+
+// A provider that is down or hanging stalled every login once the document expired.
+func TestGetDiscovery_StaleDocumentDoesNotStallLogins(t *testing.T) {
+	var hits atomic.Int32
+	var ts *httptest.Server
+	ts = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		if hits.Add(1) > 1 {
+			time.Sleep(2 * time.Second)
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		fmt.Fprintf(w, `{"issuer":%q,"authorization_endpoint":"a","token_endpoint":"t","jwks_uri":"j"}`, ts.URL)
+	}))
+	defer ts.Close()
+	p := buildProvider(t, ts.URL, ts.Client())
+	if _, err := p.getDiscovery(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	p.discFetchedAt = time.Now().Add(-2 * discoveryTTL)
+
+	start := time.Now()
+	for range 5 {
+		if doc, err := p.getDiscovery(context.Background()); err != nil || doc == nil {
+			t.Fatalf("doc=%v err=%v, want the stale document", doc, err)
+		}
+	}
+	if took := time.Since(start); took > 1900*time.Millisecond {
+		t.Errorf("5 lookups took %v, want at most one short wait", took)
+	}
+	if n := hits.Load(); n != 2 {
+		t.Errorf("fetches=%d, want the first one and one refetch", n)
+	}
+}

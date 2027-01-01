@@ -31,6 +31,8 @@ type SessionPort interface {
 
 // SessionRevoker is optionally implemented by a SessionPort to rotate refresh
 // tokens atomically. RevokeIfActive reports false when the session was already revoked.
+// It records types.RevokeReasonRotation, and Revoke and RevokeAllForUser record
+// types.RevokeReasonEnded; see types.Session.RevokeReason.
 type SessionRevoker interface {
 	RevokeIfActive(ctx context.Context, sessionID string) (bool, error)
 }

@@ -31,6 +31,9 @@ type Config struct {
 	// Leave empty to accept any Google account.
 	HostedDomain string
 
+	// ExtraScopes beyond the minimum set (openid email profile).
+	ExtraScopes []string
+
 	// HTTPClient allows injecting a custom client useful for tests.
 	HTTPClient *http.Client
 }
@@ -47,6 +50,7 @@ func New(cfg Config) *Provider {
 		ClientID:     cfg.ClientID,
 		ClientSecret: cfg.ClientSecret,
 		RedirectURI:  cfg.RedirectURI,
+		ExtraScopes:  cfg.ExtraScopes,
 		JWKSCacheTTL: time.Hour,
 		HTTPClient:   cfg.HTTPClient,
 	}

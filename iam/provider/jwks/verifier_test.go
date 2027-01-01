@@ -179,3 +179,14 @@ func TestNewVerifier_ClockSkewIsCapped(t *testing.T) {
 		t.Fatalf("ClockSkew=%s, want the 5m cap", v.cfg.ClockSkew)
 	}
 }
+
+// Attack: a publisher with a huge RSA key burns seconds of CPU per bogus token.
+func TestVerifier_OversizedKeyIsNotUsed(t *testing.T) {
+	n := make([]byte, 65536/8)
+	_, _ = rand.Read(n)
+	n[0], n[len(n)-1] = n[0]|0x80, n[len(n)-1]|1
+	srv := newJWKSServer(t, fmt.Sprintf(`{"keys":[{"kty":"RSA","kid":"big","n":"%s","e":"AQAB"}]}`, b64(n)))
+	if keys, err := newTestVerifier(t, srv, nil).Check(context.Background()); err == nil {
+		t.Fatalf("keys=%d, want the key set to be rejected", keys)
+	}
+}

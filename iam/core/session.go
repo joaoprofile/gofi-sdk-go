@@ -68,11 +68,20 @@ func buildRefreshToken(sessionID string) (string, error) {
 	return sessionID + "." + randomPart, nil
 }
 
+// maxSessionIDLen is well above the 36 characters of the ids core issues.
+const maxSessionIDLen = 128
+
 // parseRefreshToken extracts the sessionID from a refresh token in the format {sessionID}.{random}.
+// The id comes from the client and becomes part of a store key: without the
+// character check "user:<id>.x" would read other keys of the session store.
 func parseRefreshToken(token string) (sessionID string, err error) {
-	idx := strings.Index(token, ".")
-	if idx <= 0 {
+	sessionID, _, ok := strings.Cut(token, ".")
+	if !ok || sessionID == "" || len(sessionID) > maxSessionIDLen || strings.ContainsFunc(sessionID, notSessionIDChar) {
 		return "", ErrTokenInvalid
 	}
-	return token[:idx], nil
+	return sessionID, nil
+}
+
+func notSessionIDChar(r rune) bool {
+	return (r < '0' || r > '9') && (r < 'a' || r > 'z') && (r < 'A' || r > 'Z') && r != '-' && r != '_'
 }

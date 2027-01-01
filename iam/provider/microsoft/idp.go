@@ -49,6 +49,9 @@ type Config struct {
 	// AllowedTenants optionally restricts logins to these tenant IDs (tid claim).
 	AllowedTenants []string
 
+	// ExtraScopes beyond the minimum set (openid email profile).
+	ExtraScopes []string
+
 	// HTTPClient allows injecting a custom client useful for tests.
 	HTTPClient *http.Client
 }
@@ -71,6 +74,7 @@ func New(cfg Config) *Provider {
 		ClientID:       cfg.ClientID,
 		ClientSecret:   cfg.ClientSecret,
 		RedirectURI:    cfg.RedirectURI,
+		ExtraScopes:    cfg.ExtraScopes,
 		JWKSCacheTTL:   time.Hour,
 		HTTPClient:     cfg.HTTPClient,
 		ValidateIssuer: issuerValidator(cfg.TenantID, cfg.AllowedTenants),

@@ -50,3 +50,27 @@ func TestAuthInterceptor_OtherMethodsRequireToken(t *testing.T) {
 		t.Fatal("expected Unauthenticated without metadata")
 	}
 }
+
+// "/users.v1.Users/Get" used to open every method whose name starts with Get.
+func TestWithPublicMethods_MatchesWholeNames(t *testing.T) {
+	cases := []struct {
+		entry, method string
+		public        bool
+	}{
+		{"/users.v1.Users/Get", "/users.v1.Users/Get", true},
+		{"/users.v1.Users/Get", "/users.v1.Users/GetAllSecrets", false},
+		{"/users.v1.Users/", "/users.v1.Users/Get", true},
+		{"/users.v1.Users/", "/users.v1.UsersAdmin/Get", false},
+		{"/users.v1.", "/users.v1.Users/Get", true},
+		{"", "/users.v1.Users/Get", false},
+		{"/", "/users.v1.Users/Get", false},
+	}
+	for _, tc := range cases {
+		_, err := AuthInterceptor(nil, WithPublicMethods(tc.entry))(context.Background(), nil,
+			&grpc.UnaryServerInfo{FullMethod: tc.method},
+			func(context.Context, any) (any, error) { return nil, nil })
+		if (err == nil) != tc.public {
+			t.Errorf("entry %q, method %q: err=%v, want public=%v", tc.entry, tc.method, err, tc.public)
+		}
+	}
+}

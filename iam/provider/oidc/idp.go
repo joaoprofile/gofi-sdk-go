@@ -27,7 +27,7 @@ import (
 
 // Config configures the generic OIDC provider.
 type Config struct {
-	// IssuerURL is the base URL of the provider.
+	// IssuerURL is the base URL of the provider; https, or http on loopback.
 	// The discovery document is fetched from IssuerURL + "/.well-known/openid-configuration".
 	IssuerURL string
 
@@ -70,6 +70,7 @@ type Provider struct {
 	discMu        sync.RWMutex
 	discovery     *discoveryDoc
 	discFetchedAt time.Time
+	discTriedAt   time.Time // last attempt since discFetchedAt; zero when there was none
 	discFlight    flight.Group
 	jwks          *jwks.Cache
 }
@@ -206,15 +207,37 @@ func (p *Provider) redirectURI(in string) (string, error) {
 	}
 }
 
+// cachedDiscovery returns the cached document, if any, and whether the caller
+// should refetch it. Of several callers holding a stale one only one is told to.
+func (p *Provider) cachedDiscovery() (doc *discoveryDoc, refetch bool) {
+	p.discMu.Lock()
+	defer p.discMu.Unlock()
+	if p.discovery != nil {
+		if time.Since(p.discFetchedAt) < discoveryTTL {
+			return p.discovery, false
+		}
+		// Another caller is fetching, or just failed to.
+		if time.Since(p.discTriedAt) < flight.RetryAfter {
+			return p.discovery, false
+		}
+	}
+	p.discTriedAt = time.Now()
+	return p.discovery, true
+}
+
 // getDiscovery returns the cached document, refetching after discoveryTTL; on a
-// failed refresh the previous document is served so an IdP blip does not break login.
-// Concurrent refetches share one request and no lock is held during it.
+// slow or failed refresh the previous document is served so an IdP blip does not
+// break or stall login. Concurrent refetches share one request and no lock is
+// held during it.
 func (p *Provider) getDiscovery(ctx context.Context) (*discoveryDoc, error) {
-	p.discMu.RLock()
-	doc, fresh := p.discovery, time.Since(p.discFetchedAt) < discoveryTTL
-	p.discMu.RUnlock()
-	if doc != nil && fresh {
+	doc, refetch := p.cachedDiscovery()
+	if !refetch {
 		return doc, nil
+	}
+	if doc != nil {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, flight.StaleWait)
+		defer cancel()
 	}
 	err := p.discFlight.Do(ctx, func(fctx context.Context) error {
 		d, err := p.fetchDiscovery(fctx)
@@ -222,7 +245,7 @@ func (p *Provider) getDiscovery(ctx context.Context) (*discoveryDoc, error) {
 			return err
 		}
 		p.discMu.Lock()
-		p.discovery, p.discFetchedAt = d, time.Now()
+		p.discovery, p.discFetchedAt, p.discTriedAt = d, time.Now(), time.Time{}
 		p.discMu.Unlock()
 		return nil
 	})
@@ -236,6 +259,11 @@ func (p *Provider) getDiscovery(ctx context.Context) (*discoveryDoc, error) {
 }
 
 func (p *Provider) fetchDiscovery(ctx context.Context) (*discoveryDoc, error) {
+	// The document names the endpoint that receives the client secret and the keys
+	// that sign id_tokens: over plain http anyone on the path chooses both.
+	if err := jwks.RequireHTTPS(p.cfg.IssuerURL); err != nil {
+		return nil, err
+	}
 	discURL := strings.TrimRight(p.cfg.IssuerURL, "/") + "/.well-known/openid-configuration"
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, discURL, nil)
 	if err != nil {
@@ -377,6 +405,10 @@ func (p *Provider) checkIDTokenClaims(mc gojwt.MapClaims, expectedNonce string) 
 		if err := p.cfg.ValidateClaims(mc); err != nil {
 			return nil, err
 		}
+	}
+	// An empty ExternalID would make every such user the same account.
+	if sub, _ := mc["sub"].(string); sub == "" {
+		return nil, ErrMissingSubject
 	}
 	return mapClaims(mc, p.name), nil
 }

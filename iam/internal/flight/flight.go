@@ -8,6 +8,14 @@ import (
 	"time"
 )
 
+// Stale documents stay in use while their refetch is slow or failing: one caller
+// waits at most StaleWait for it and the others are served at once, until
+// RetryAfter has passed since the attempt.
+const (
+	StaleWait  = time.Second
+	RetryAfter = 30 * time.Second
+)
+
 // DefaultTimeout bounds a shared fetch even with an HTTP client without timeout.
 const DefaultTimeout = 30 * time.Second
 

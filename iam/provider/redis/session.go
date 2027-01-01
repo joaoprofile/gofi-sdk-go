@@ -93,6 +93,16 @@ func NewProviderWithClient(client goredis.UniversalClient, keyPrefix string) *Pr
 	return &Provider{client: client, keyPrefix: keyPrefix}
 }
 
+// indexSession adds a session id to the user index and only ever extends the
+// index's TTL: a session near its end must not drop the longer ones from it.
+// (EXPIRE GT needs Redis 7.) KEYS: index. ARGV: session id, ttl ms.
+const indexSession = `
+redis.call("SADD", KEYS[1], ARGV[1])
+if redis.call("PTTL", KEYS[1]) < tonumber(ARGV[2]) then
+	redis.call("PEXPIRE", KEYS[1], ARGV[2])
+end
+return 0`
+
 // Save persists the session in Redis with a TTL calculated from ExpiresAt.
 // The raw RefreshToken field is never serialized — only RefreshTokenHash is persisted.
 // SessionExtra is stored as is (plain JSON): protect Redis with TLS and ACLs
@@ -116,8 +126,7 @@ func (p *Provider) Save(ctx context.Context, session *types.Session) error {
 	_, err = p.client.Pipelined(ctx, func(pipe goredis.Pipeliner) error {
 		pipe.Set(ctx, p.sessionKey(session.ID), data, ttl)
 		// User index to support ListByUser and RevokeAllForUser.
-		pipe.SAdd(ctx, userKey, session.ID)
-		pipe.Expire(ctx, userKey, ttl+time.Minute)
+		pipe.Eval(ctx, indexSession, []string{userKey}, session.ID, (ttl + time.Minute).Milliseconds())
 		return nil
 	})
 	if err != nil {
@@ -145,23 +154,35 @@ func (p *Provider) Get(ctx context.Context, sessionID string) (*types.Session, e
 }
 
 // Revoke invalidates a specific session by marking it as revoked and updating it in Redis.
+// An already revoked session keeps its original revocation.
 func (p *Provider) Revoke(ctx context.Context, sessionID string) error {
-	session, err := p.Get(ctx, sessionID)
-	if err != nil {
-		return err
-	}
-
-	data, err := json.Marshal(markRevoked(session)) // #nosec G117 -- loaded sessions carry no raw tokens
-	if err != nil {
-		return fmt.Errorf("iam/redis: failed to marshal revoked session: %w", err)
-	}
-
-	return p.client.Set(ctx, p.sessionKey(sessionID), data, revokedTTL(session)).Err()
+	_, err := p.revoke(ctx, sessionID, "user", types.RevokeReasonEnded)
+	return err
 }
 
-// RevokeIfActive revokes the session with an optimistic WATCH/MULTI transaction,
-// so only one of several concurrent refreshes can rotate it.
+// RevokeIfActive revokes the session being rotated, so only one of several
+// concurrent refreshes can rotate it.
 func (p *Provider) RevokeIfActive(ctx context.Context, sessionID string) (bool, error) {
+	return p.revoke(ctx, sessionID, "token_rotation", types.RevokeReasonRotation)
+}
+
+// revokeAttempts bounds the retries after losing to a concurrent writer.
+const revokeAttempts = 5
+
+// revoke reports false when the session was already revoked. It retries when
+// another writer changed the session first, so a logout is never lost to one.
+func (p *Provider) revoke(ctx context.Context, sessionID, by, reason string) (bool, error) {
+	for range revokeAttempts {
+		revoked, err := p.tryRevoke(ctx, sessionID, by, reason)
+		if !errors.Is(err, goredis.TxFailedErr) {
+			return revoked, err
+		}
+	}
+	return false, fmt.Errorf("iam/redis: failed to revoke session: %w", goredis.TxFailedErr)
+}
+
+// tryRevoke uses an optimistic WATCH/MULTI transaction.
+func (p *Provider) tryRevoke(ctx context.Context, sessionID, by, reason string) (bool, error) {
 	key := p.sessionKey(sessionID)
 	revoked := false
 	err := p.client.Watch(ctx, func(tx *goredis.Tx) error {
@@ -180,7 +201,7 @@ func (p *Provider) RevokeIfActive(ctx context.Context, sessionID string) (bool, 
 			return nil
 		}
 		ttl := revokedTTL(&s)
-		out, err := json.Marshal(markRevoked(&s)) // #nosec G117 -- loaded sessions carry no raw tokens
+		out, err := json.Marshal(markRevoked(&s, by, reason)) // #nosec G117 -- loaded sessions carry no raw tokens
 		if err != nil {
 			return fmt.Errorf("iam/redis: failed to marshal revoked session: %w", err)
 		}
@@ -194,9 +215,6 @@ func (p *Provider) RevokeIfActive(ctx context.Context, sessionID string) (bool, 
 		revoked = err == nil
 		return err
 	}, key)
-	if errors.Is(err, goredis.TxFailedErr) {
-		return false, nil // a concurrent writer changed the session first
-	}
 	return revoked, err
 }
 
@@ -316,15 +334,9 @@ func revokedTTL(s *types.Session) time.Duration {
 	return max(time.Until(s.ExpiresAt), revokedRetention)
 }
 
-// markRevoked keeps the original revocation time of an already revoked session.
-func markRevoked(s *types.Session) *types.Session {
-	if s.Revoked {
-		return sanitize(s)
-	}
+func markRevoked(s *types.Session, by, reason string) *types.Session {
 	now := time.Now()
-	s.Revoked = true
-	s.RevokedAt = &now
-	s.RevokedBy = "user"
+	s.Revoked, s.RevokedAt, s.RevokedBy, s.RevokeReason = true, &now, by, reason
 	return sanitize(s)
 }
 

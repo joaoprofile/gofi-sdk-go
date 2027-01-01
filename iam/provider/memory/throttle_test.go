@@ -119,3 +119,46 @@ func TestRevokeAllForUser_RecordsCutoff(t *testing.T) {
 		t.Fatalf("cutoff %v before %v", got, before)
 	}
 }
+
+var _ port.LoginReleaser = (*LoginThrottler)(nil)
+
+func TestLoginThrottler_ReservesAttemptsInProgress(t *testing.T) {
+	c := &clock{t: time.Unix(1_000_000, 0)}
+	th := NewLoginThrottler(ThrottleConfig{MaxAttempts: 3, Window: time.Minute, Lockout: 5 * time.Minute})
+	th.now = c.now
+	ctx := context.Background()
+	at := func(id string) port.LoginAttempt { return port.LoginAttempt{Email: "a", IPAddress: "ip", ID: id} }
+
+	for _, id := range []string{"1", "2", "3"} {
+		if err := th.Allow(ctx, at(id)); err != nil {
+			t.Fatalf("attempt %s: %v", id, err)
+		}
+	}
+	if err := th.Allow(ctx, at("4")); !errors.Is(err, core.ErrTooManyAttempts) {
+		t.Fatalf("err=%v, want the limit to cover attempts in progress", err)
+	}
+	// A reservation and its failure count once: two failures do not lock.
+	_ = th.Failure(ctx, at("1"))
+	_ = th.Failure(ctx, at("2"))
+	_ = th.Release(ctx, at("3"))
+	if err := th.Allow(ctx, at("5")); err != nil {
+		t.Fatalf("the released slot must be free: %v", err)
+	}
+	_ = th.Success(ctx, at("5"))
+	if err := th.Allow(ctx, at("6")); err != nil {
+		t.Fatalf("success must clear the email: %v", err)
+	}
+	if n := len(th.pending["i:ip"]); n != 1 {
+		t.Fatalf("pending for the IP=%d, want only attempt 6", n)
+	}
+	// Attempt 6 is abandoned: it holds its slot for the window, then expires.
+	_ = th.Failure(ctx, at("7"))
+	_ = th.Failure(ctx, at("8"))
+	if err := th.Allow(ctx, at("9")); !errors.Is(err, core.ErrTooManyAttempts) {
+		t.Fatalf("err=%v, want the abandoned attempt to count", err)
+	}
+	c.t = c.t.Add(time.Minute + time.Second)
+	if err := th.Allow(ctx, at("10")); err != nil {
+		t.Fatalf("abandoned reservation must expire: %v", err)
+	}
+}

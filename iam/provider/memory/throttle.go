@@ -2,6 +2,7 @@ package memory
 
 import (
 	"context"
+	"maps"
 	"sync"
 	"time"
 
@@ -38,12 +39,14 @@ const sweepAt = 10_000
 
 // LoginThrottler implements port.LoginThrottler in memory with a sliding
 // window per email and per IP. Single instance only; use provider/redis with
-// several instances.
+// several instances. Attempts in progress count towards the limits, so a burst
+// of parallel guesses gets no more tries than the same guesses in sequence.
 type LoginThrottler struct {
 	cfg      ThrottleConfig
 	mu       sync.Mutex
 	failures map[string][]time.Time
-	locked   map[string]time.Time // key -> lockout end
+	pending  map[string]map[string]time.Time // key -> attempt ID -> start
+	locked   map[string]time.Time            // key -> lockout end
 	now      func() time.Time
 }
 
@@ -52,6 +55,7 @@ func NewLoginThrottler(cfg ThrottleConfig) *LoginThrottler {
 	return &LoginThrottler{
 		cfg:      cfg.withDefaults(),
 		failures: map[string][]time.Time{},
+		pending:  map[string]map[string]time.Time{},
 		locked:   map[string]time.Time{},
 		now:      time.Now,
 	}
@@ -70,17 +74,49 @@ func (t *LoginThrottler) keys(a port.LoginAttempt) []throttleKey {
 	return keys
 }
 
-// Allow returns core.ErrTooManyAttempts while the email or the IP is locked out.
+// Allow returns core.ErrTooManyAttempts while the email or the IP is locked out
+// or has as many attempts in progress as it has failures left. It reserves the
+// attempt when it has an ID; a reservation never settled holds its slot for a Window.
 func (t *LoginThrottler) Allow(_ context.Context, a port.LoginAttempt) error {
 	now := t.now()
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	for _, k := range t.keys(a) {
+	keys := t.keys(a)
+	for _, k := range keys {
 		if until, ok := t.locked[k.key]; ok && now.Before(until) {
 			return core.ErrTooManyAttempts
 		}
+		if a.ID != "" && len(t.recent(k.key, now))+t.inProgress(k.key, now) >= k.limit {
+			return core.ErrTooManyAttempts
+		}
+	}
+	if a.ID == "" {
+		return nil
+	}
+	for _, k := range keys {
+		if t.pending[k.key] == nil {
+			t.pending[k.key] = map[string]time.Time{}
+		}
+		t.pending[k.key][a.ID] = now
 	}
 	return nil
+}
+
+// inProgress drops the reservations older than the window and counts the rest.
+func (t *LoginThrottler) inProgress(key string, now time.Time) int {
+	from := now.Add(-t.cfg.Window)
+	maps.DeleteFunc(t.pending[key], func(_ string, at time.Time) bool { return !at.After(from) })
+	return len(t.pending[key])
+}
+
+// settle gives back the reservation of a.
+func (t *LoginThrottler) settle(a port.LoginAttempt) {
+	for _, k := range t.keys(a) {
+		delete(t.pending[k.key], a.ID)
+		if len(t.pending[k.key]) == 0 {
+			delete(t.pending, k.key)
+		}
+	}
 }
 
 // Failure counts a failed attempt and locks the key once its limit is reached.
@@ -89,6 +125,7 @@ func (t *LoginThrottler) Failure(_ context.Context, a port.LoginAttempt) error {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	t.sweep(now)
+	t.settle(a)
 	for _, k := range t.keys(a) {
 		recent := t.recent(k.key, now)
 		recent = append(recent, now)
@@ -105,7 +142,16 @@ func (t *LoginThrottler) Failure(_ context.Context, a port.LoginAttempt) error {
 // Success clears the failures of the email; the IP count is kept.
 func (t *LoginThrottler) Success(_ context.Context, a port.LoginAttempt) error {
 	t.mu.Lock()
+	t.settle(a)
 	delete(t.failures, "e:"+a.Email)
+	t.mu.Unlock()
+	return nil
+}
+
+// Release implements port.LoginReleaser: the attempt ended without a verdict.
+func (t *LoginThrottler) Release(_ context.Context, a port.LoginAttempt) error {
+	t.mu.Lock()
+	t.settle(a)
 	t.mu.Unlock()
 	return nil
 }
@@ -123,7 +169,7 @@ func (t *LoginThrottler) recent(key string, now time.Time) []time.Time {
 }
 
 func (t *LoginThrottler) sweep(now time.Time) {
-	if len(t.failures)+len(t.locked) < sweepAt {
+	if len(t.failures)+len(t.locked)+len(t.pending) < sweepAt {
 		return
 	}
 	for k, until := range t.locked {
@@ -134,6 +180,11 @@ func (t *LoginThrottler) sweep(now time.Time) {
 	for k := range t.failures {
 		if len(t.recent(k, now)) == 0 {
 			delete(t.failures, k)
+		}
+	}
+	for k := range t.pending {
+		if t.inProgress(k, now) == 0 {
+			delete(t.pending, k)
 		}
 	}
 }

@@ -15,7 +15,10 @@ const maxBody = 1 << 20
 // maxErrorBody caps the token endpoint error body kept in TokenEndpointError.
 const maxErrorBody = 512
 
-// ErrInsecureEndpoint is returned for a token or JWKS endpoint that is not
+// ErrMissingSubject is returned for an id_token whose sub is missing or not a string.
+var ErrMissingSubject = errors.New("iam/oidc: id_token without a sub")
+
+// ErrInsecureEndpoint is returned for an issuer, token or JWKS endpoint that is not
 // https (plain http is accepted only on loopback, for tests).
 var ErrInsecureEndpoint = jwks.ErrInsecureEndpoint
 
