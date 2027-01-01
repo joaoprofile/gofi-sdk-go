@@ -97,7 +97,7 @@ type safeTransport struct {
 
 func (t *safeTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	if req.URL.Scheme != "https" {
-		return nil, fmt.Errorf("%w: %s", ErrInsecureScheme, req.URL.Redacted())
+		return nil, fmt.Errorf("%w: %s", ErrInsecureScheme, cutQuery(req.URL.Redacted()))
 	}
 	resp, err := t.next.RoundTrip(req)
 	if err != nil {
@@ -153,6 +153,9 @@ var blockedPrefixes = []netip.Prefix{
 	netip.MustParsePrefix("240.0.0.0/4"),
 	netip.MustParsePrefix("64:ff9b::/96"), // NAT64 can reach IPv4 internals
 	netip.MustParsePrefix("64:ff9b:1::/48"),
+	netip.MustParsePrefix("2002::/16"), // 6to4 embeds an IPv4 address
+	netip.MustParsePrefix("2001::/32"), // Teredo, same
+	netip.MustParsePrefix("::/96"),     // IPv4-compatible, same
 	netip.MustParsePrefix("2001:db8::/32"),
 	netip.MustParsePrefix("fec0::/10"),
 }

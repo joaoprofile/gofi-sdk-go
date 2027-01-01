@@ -83,6 +83,7 @@ func serverOptions(c ServerConfig) ([]grpc.ServerOption, error) {
 	opts := []grpc.ServerOption{
 		grpc.MaxRecvMsgSize(orDefaultInt(c.MaxRecvMsgSize, DefaultMaxMsgSize)),
 		grpc.MaxSendMsgSize(orDefaultInt(c.MaxSendMsgSize, DefaultMaxMsgSize)),
+		grpc.MaxConcurrentStreams(c.maxConcurrentStreams()),
 		grpc.ConnectionTimeout(orDefault(c.ConnectionTimeout, DefaultConnectionTimeout)),
 		grpc.KeepaliveParams(keepalive.ServerParameters{
 			Time:                  orDefault(k.Time, DefaultKeepaliveTime),
@@ -97,9 +98,6 @@ func serverOptions(c ServerConfig) ([]grpc.ServerOption, error) {
 		}),
 		grpc.ChainUnaryInterceptor(unaryChain(c)...),
 		grpc.ChainStreamInterceptor(streamChain(c)...),
-	}
-	if c.MaxConcurrentStreams > 0 {
-		opts = append(opts, grpc.MaxConcurrentStreams(c.MaxConcurrentStreams))
 	}
 	if !c.DisableTelemetry {
 		opts = append(opts, grpc.StatsHandler(serverStatsHandler()))

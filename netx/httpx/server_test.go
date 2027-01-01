@@ -20,11 +20,12 @@ import (
 
 func newTestHTTPServer() *httpServer {
 	global := mustCORSPolicy(DefaultCORSConfig())
+	mux := chi.NewMux()
 	return &httpServer{
 		config:     &WSConfig{ServerPort: ":0"},
-		router:     chi.NewMux(),
+		router:     mux,
 		cors:       global,
-		preflights: newRoutePreflights(global),
+		preflights: newRoutePreflights(mux),
 	}
 }
 
@@ -234,20 +235,65 @@ func TestRegisterRoute_PrivateRouteUsesAuth(t *testing.T) {
 	assert.True(t, authCalled, "auth deve ser chamado em rotas privadas")
 }
 
-func TestRegisterRoute_PrivateRouteWithoutAuthMiddleware(t *testing.T) {
+// Regression: private routes without an auth middleware were served to anyone.
+func TestRegisterRoute_PrivateRouteWithoutAuthMiddlewareIsRefused(t *testing.T) {
 	ws := newTestHTTPServer()
-	// ws.auth is nil — must not panic
+	called := false
+	ws.AddHandlers(&mockRouterHandler{routes: PrivateRoutes("/api", GET("/secured").To(func(http.ResponseWriter, *http.Request) {
+		called = true
+	}))})
 
-	route := PrivateRoutes("/api", GET("/secured").To(func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusOK)
-	}))
-	ws.AddHandlers(&mockRouterHandler{routes: route})
-
-	req := httptest.NewRequest(http.MethodGet, "/api/secured", nil)
 	rec := httptest.NewRecorder()
-	ws.router.ServeHTTP(rec, req)
+	ws.router.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/secured", nil))
+	assert.Equal(t, http.StatusUnauthorized, rec.Code)
+	assert.False(t, called, "the handler must not run without auth")
 
-	assert.Equal(t, http.StatusOK, rec.Code)
+	served := make(chan error, 1)
+	go func() { served <- ws.ListenAndServe() }()
+	select {
+	case err := <-served:
+		assert.ErrorContains(t, err, "GET /api/secured", "the error names a route")
+	case <-time.After(5 * time.Second):
+		_ = ws.Shutdown(context.Background())
+		t.Fatal("the server started with an unprotected private route")
+	}
+}
+
+// Regression: UseAuth called after AddHandlers left the private routes open.
+func TestUseAuth_AppliesToRoutesAddedBeforeIt(t *testing.T) {
+	ws := newTestHTTPServer()
+	ok := func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) }
+	ws.AddHandlers(&mockRouterHandler{routes: append(PrivateRoutes("/api", GET("/secured").To(ok)), PublicRoutes("/api", GET("/open").To(ok))...)})
+
+	authMw := func(code int) Middleware {
+		return func(next http.Handler) http.Handler {
+			return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Header.Get("Authorization") == "" {
+					w.WriteHeader(code)
+					return
+				}
+				next.ServeHTTP(w, r)
+			})
+		}
+	}
+	ws.UseAuth(authMw(http.StatusUnauthorized))
+	ws.UseAuth(authMw(http.StatusTeapot)) // only for routes added from here on
+	ws.AddHandlers(&mockRouterHandler{routes: PrivateRoutes("/v2", GET("/secured").To(ok))})
+
+	get := func(path, token string) int {
+		req := httptest.NewRequest(http.MethodGet, path, nil)
+		if token != "" {
+			req.Header.Set("Authorization", token)
+		}
+		rec := httptest.NewRecorder()
+		ws.router.ServeHTTP(rec, req)
+		return rec.Code
+	}
+	assert.Equal(t, http.StatusUnauthorized, get("/api/secured", ""))
+	assert.Equal(t, http.StatusOK, get("/api/secured", "Bearer x"))
+	assert.Equal(t, http.StatusTeapot, get("/v2/secured", ""), "each route keeps the auth current when it was bound")
+	assert.Equal(t, http.StatusOK, get("/api/open", ""), "public routes never get it")
+	assert.NoError(t, ws.checkAuth())
 }
 
 func TestRegisterRoute_WithCorsConfig_SetsHeaders(t *testing.T) {

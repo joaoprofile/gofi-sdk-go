@@ -41,6 +41,7 @@ func TestIsBlocked(t *testing.T) {
 		"100.64.0.1", "0.0.0.0", "255.255.255.255", "224.0.0.1", "198.18.0.1",
 		"::1", "::", "fe80::1", "fd00:ec2::254", "fc00::1", "::ffff:127.0.0.1",
 		"::ffff:169.254.169.254", "64:ff9b::a00:1", "2001:db8::1",
+		"2002:7f00:1::", "2001:0:a00:1::1", "::7f00:1", // IPv4 inside 6to4, Teredo and IPv4-compatible
 	}
 	public := []string{"8.8.8.8", "1.1.1.1", "200.160.2.3", "2606:4700:4700::1111"}
 	for _, s := range blocked {
@@ -74,8 +75,9 @@ func TestSafeClient_AllowedNetworkReachesTheServer(t *testing.T) {
 }
 
 func TestSafeClient_RejectsPlainHTTP(t *testing.T) {
-	_, err := get(t, NewSafeClient(SafeClientConfig{AllowedNetworks: loopbackNet}), "http://127.0.0.1:1/x")
+	_, err := get(t, NewSafeClient(SafeClientConfig{AllowedNetworks: loopbackNet}), "http://127.0.0.1:1/x?api_key=TOPSECRET")
 	assert.ErrorIs(t, err, ErrInsecureScheme)
+	assert.NotContains(t, errors.Unwrap(err).Error(), "TOPSECRET", "net/http already names the URL")
 }
 
 func TestSafeClient_BodyOverTheCapFails(t *testing.T) {

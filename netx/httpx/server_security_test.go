@@ -129,6 +129,73 @@ func TestServer_RecovererLogsAndRespondsGeneric500(t *testing.T) {
 	assert.Contains(t, logs.String(), `"stack":`)
 }
 
+// Regression: a panic after the first write appended the JSON error to the
+// body and ended it cleanly, so a truncated download looked complete.
+func TestServer_PanicAfterWriteAbortsTheResponse(t *testing.T) {
+	for _, h2 := range []bool{false, true} {
+		for _, flush := range []bool{false, true} {
+			t.Run(fmt.Sprintf("h2=%v flush=%v", h2, flush), func(t *testing.T) {
+				logs := captureLogs(t)
+				ws := NewServer(&WSConfig{}).(*httpServer)
+				ws.AddHandlers(routesFunc(func() []*Route {
+					return PublicRoutes("/", GET("/export").To(func(w http.ResponseWriter, _ *http.Request) {
+						_, _ = io.WriteString(w, "row 1\n")
+						if flush {
+							w.(http.Flusher).Flush()
+						}
+						panic("db gone")
+					}))
+				}))
+				srv := httptest.NewUnstartedServer(ws.instrumented(ws.handler()))
+				srv.EnableHTTP2 = h2
+				srv.StartTLS()
+				defer srv.Close()
+
+				resp, err := srv.Client().Get(srv.URL + "/export")
+				if err == nil {
+					defer func() { _ = resp.Body.Close() }()
+					var body []byte
+					body, err = io.ReadAll(resp.Body)
+					assert.NotContains(t, string(body), "internal server error")
+				}
+				assert.Error(t, err, "the client must see that the response was cut")
+				srv.Close() // the handler is done: logs can be read
+				assert.Contains(t, logs.String(), `"msg":"panic recovered"`)
+				assert.Contains(t, logs.String(), `"panic":"db gone"`)
+			})
+		}
+	}
+}
+
+func TestRecoverer_InformationalResponseIsNotAWrite(t *testing.T) {
+	h := Recoverer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusEarlyHints)
+		panic("boom")
+	}))
+	srv := httptest.NewServer(h)
+	defer srv.Close()
+	resp, err := srv.Client().Get(srv.URL)
+	require.NoError(t, err)
+	_ = resp.Body.Close()
+	assert.Equal(t, http.StatusInternalServerError, resp.StatusCode)
+}
+
+func TestServer_PanicAfterTheRequestTimeoutAnswers504(t *testing.T) {
+	ws := NewServer(&WSConfig{RequestTimeout: time.Millisecond}).(*httpServer)
+	ws.AddHandlers(routesFunc(func() []*Route {
+		return PublicRoutes("/", GET("/slow").To(func(_ http.ResponseWriter, r *http.Request) {
+			<-r.Context().Done()
+			panic("nil result")
+		}))
+	}))
+	srv := httptest.NewServer(ws.handler())
+	defer srv.Close()
+	resp, err := srv.Client().Get(srv.URL + "/slow")
+	require.NoError(t, err)
+	_ = resp.Body.Close()
+	assert.Equal(t, http.StatusGatewayTimeout, resp.StatusCode)
+}
+
 func TestRecoverer_RepanicsAbortHandler(t *testing.T) {
 	h := Recoverer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { panic(http.ErrAbortHandler) }))
 	assert.PanicsWithValue(t, http.ErrAbortHandler, func() {

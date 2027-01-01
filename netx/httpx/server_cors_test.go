@@ -320,3 +320,30 @@ func TestWSConfigValidate(t *testing.T) {
 type routesFunc func() []*Route
 
 func (f routesFunc) Handlers() []*Route { return f() }
+
+// Regression: only routes with their own CORS were looked up, so the
+// preflight of a static path got the policy of a sibling "/{id}" route.
+func TestServer_RoutePreflight_StaticSiblingKeepsGlobalPolicy(t *testing.T) {
+	ws := NewServer(&WSConfig{AllowedOrigins: []string{"https://app.com"}}).(*httpServer)
+	ok := func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) }
+	ws.AddHandlers(routesFunc(func() []*Route {
+		return PublicRoutes("/w",
+			GET("/{id}").To(ok).Cors(&CorsConfig{AllowedOrigins: []string{AnyOrigin}}),
+			GET("/list").To(ok),
+			PUT("/export").To(ok),
+		)
+	}))
+
+	rec := preflight(t, ws.router, "/w/list", "https://evil.com", "GET", "")
+	assert.Equal(t, http.StatusForbidden, rec.Code)
+	assert.Empty(t, rec.Header().Get(headerACAO))
+	rec = preflight(t, ws.router, "/w/list", "https://app.com", "GET", "")
+	assert.Equal(t, "https://app.com", rec.Header().Get(headerACAO))
+
+	rec = preflight(t, ws.router, "/w/42", "https://evil.com", "GET", "")
+	assert.Equal(t, AnyOrigin, rec.Header().Get(headerACAO))
+	rec = preflight(t, ws.router, "/w/export", "https://evil.com", "GET", "")
+	assert.Equal(t, AnyOrigin, rec.Header().Get(headerACAO), "GET /w/export is served by /w/{id}")
+	rec = preflight(t, ws.router, "/w/export", "https://evil.com", "PUT", "")
+	assert.Equal(t, http.StatusForbidden, rec.Code)
+}

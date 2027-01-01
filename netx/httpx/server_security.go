@@ -119,10 +119,13 @@ func isHTTPS(r *http.Request, trusted []netip.Prefix) bool {
 }
 
 // Recoverer turns a handler panic into a generic 500 and logs the panic with
-// the request ID, trace and stack. http.ErrAbortHandler is re-raised, so
+// the request ID, trace and stack. When the response already started, the
+// connection (the stream, in HTTP/2) is aborted instead, so the client sees a
+// cut response and not a complete one. http.ErrAbortHandler is re-raised, so
 // net/http aborts the response as intended.
 func Recoverer(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		rw := newResponseWriter(w)
 		defer func() {
 			rec := recover()
 			if rec == nil {
@@ -139,9 +142,12 @@ func Recoverer(next http.Handler) http.Handler {
 				slog.String("panic", fmt.Sprint(rec)),
 				slog.String("stack", string(debug.Stack())),
 			)
-			internalError(w)
+			if rw.wrote {
+				panic(http.ErrAbortHandler)
+			}
+			internalError(rw)
 		}()
-		next.ServeHTTP(w, r)
+		next.ServeHTTP(rw, r)
 	})
 }
 

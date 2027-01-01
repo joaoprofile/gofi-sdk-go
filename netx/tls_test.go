@@ -146,6 +146,10 @@ func TestServerTLSConfig(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, tls.VerifyClientCertIfGiven, cfg.ClientAuth)
 
+	cfg, err = serverTLSConfig(&TLSConfig{CertFile: certFile, KeyFile: keyFile, ClientAuth: tls.RequireAnyClientCert})
+	require.NoError(t, err)
+	assert.Equal(t, tls.RequireAnyClientCert, cfg.ClientAuth, "without a CA the mode is kept")
+
 	ready := &tls.Config{MinVersion: tls.VersionTLS10} // #nosec G402 -- asserting it is raised
 	cfg, err = serverTLSConfig(&TLSConfig{Config: ready, CertFile: "ignored"})
 	require.NoError(t, err)
@@ -157,6 +161,9 @@ func TestServerTLSConfig(t *testing.T) {
 		"missing files":      {CertFile: "/nonexistent.crt", KeyFile: "/nonexistent.key"},
 		"verify without CA":  {CertFile: certFile, KeyFile: keyFile, ClientAuth: tls.RequireAndVerifyClientCert},
 		"CA file without CA": {CertFile: certFile, KeyFile: keyFile, ClientCAFile: keyFile},
+		// Regression: these modes accept any client certificate, ignoring the CA.
+		"CA with request": {CertFile: certFile, KeyFile: keyFile, ClientCAFile: caFile, ClientAuth: tls.RequestClientCert},
+		"CA with require": {CertFile: certFile, KeyFile: keyFile, ClientCAFile: caFile, ClientAuth: tls.RequireAnyClientCert},
 	} {
 		_, err := serverTLSConfig(bad)
 		assert.Error(t, err, name)

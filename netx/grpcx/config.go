@@ -1,8 +1,10 @@
 package grpcx
 
 import (
+	"cmp"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -14,6 +16,8 @@ import (
 const (
 	DefaultMaxMsgSize        = 4 << 20 // 4 MiB, gRPC's own receive default
 	DefaultConnectionTimeout = 10 * time.Second
+	// DefaultMaxConcurrentStreams is the HTTP/2 limit net/http servers use.
+	DefaultMaxConcurrentStreams = 250
 	// DefaultShutdownTimeout stays below Kubernetes' default 30s grace period.
 	DefaultShutdownTimeout = 25 * time.Second
 	// DefaultDrainDelay lets endpoints observe NOT_SERVING before the
@@ -45,7 +49,8 @@ type ServerConfig struct {
 	MaxRecvMsgSize int
 	MaxSendMsgSize int
 
-	// MaxConcurrentStreams bounds the streams per connection (0 = gRPC default).
+	// MaxConcurrentStreams bounds the streams per connection
+	// (0 = DefaultMaxConcurrentStreams; gRPC itself has no limit).
 	MaxConcurrentStreams uint32
 
 	// ConnectionTimeout bounds the connection handshake (TLS included).
@@ -122,6 +127,9 @@ func (c ServerConfig) Validate() error {
 	if c.Auth != nil && c.Auth.Validate == nil {
 		errs = append(errs, errors.New("grpcx: Auth.Validate is required"))
 	}
+	if c.Auth != nil && slices.ContainsFunc(c.Auth.PublicMethods, namesNothing) {
+		errs = append(errs, errors.New("grpcx: Auth.PublicMethods has an entry naming no package or service, which would open the whole server"))
+	}
 	k := c.Keepalive
 	if k.Time < 0 || k.Timeout < 0 || k.MinClientInterval < 0 || k.MaxConnectionIdle < 0 ||
 		k.MaxConnectionAge < 0 || k.MaxConnectionAgeGrace < 0 {
@@ -133,6 +141,10 @@ func (c ServerConfig) Validate() error {
 		}
 	}
 	return errors.Join(errs...)
+}
+
+func (c ServerConfig) maxConcurrentStreams() uint32 {
+	return cmp.Or(c.MaxConcurrentStreams, DefaultMaxConcurrentStreams)
 }
 
 func orDefault(d, fallback time.Duration) time.Duration {

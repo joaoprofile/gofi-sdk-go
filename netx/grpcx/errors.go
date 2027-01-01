@@ -65,11 +65,19 @@ func kindOf(code codes.Code) errs.ErrorKind {
 	}
 }
 
+// statusError is an error that is a gRPC status.
+type statusError interface {
+	error
+	GRPCStatus() *status.Status
+}
+
 // Status converts err into a gRPC status error. A status error passes
-// through; context cancellation and deadline map to Canceled and
-// DeadlineExceeded; an AppError becomes CodeOf(kind) with its message and an
-// ErrorInfo detail carrying its code and kind, never its cause; any other
-// error becomes Internal with a generic message. A nil err returns nil.
+// through; a wrapped one keeps its code but not the text around it, and its
+// own message only when grpcx wrote it from an AppError; context cancellation
+// and deadline map to Canceled and DeadlineExceeded; an AppError becomes
+// CodeOf(kind) with its message and an ErrorInfo detail carrying its code and
+// kind, never its cause; any other error becomes Internal with a generic
+// message. A nil err returns nil.
 func Status(err error) error {
 	if err == nil {
 		return nil
@@ -87,8 +95,11 @@ func Status(err error) error {
 		}
 		return appErrorStatus(*ptrErr).Err()
 	}
-	if _, ok := status.FromError(err); ok {
+	if _, ok := err.(statusError); ok {
 		return err
+	}
+	if inner, ok := errors.AsType[statusError](err); ok {
+		return wrappedStatus(inner).Err()
 	}
 	switch {
 	case errors.Is(err, context.Canceled):
@@ -97,6 +108,33 @@ func Status(err error) error {
 		return status.Error(codes.DeadlineExceeded, context.DeadlineExceeded.Error())
 	}
 	return status.Error(codes.Internal, internalMessage)
+}
+
+// wrapsStatus reports a status below other errors, whose text Status drops.
+func wrapsStatus(err error) bool {
+	if _, ok := err.(statusError); ok {
+		return false
+	}
+	_, ok := errors.AsType[statusError](err)
+	return ok
+}
+
+// wrappedStatus is the status to return for an error wrapping inner. The
+// message is a callee's or the transport's, written for this service and not
+// for its callers, so only the code is kept.
+func wrappedStatus(inner statusError) *status.Status {
+	st := inner.GRPCStatus()
+	for _, d := range st.Details() {
+		if info, ok := d.(*errdetails.ErrorInfo); ok && info.GetDomain() == ErrorDomain {
+			return st // an AppError message, meant for callers
+		}
+	}
+	switch code := st.Code(); code {
+	case codes.OK, codes.Internal: // an error wrapping an OK status is still an error
+		return status.New(codes.Internal, internalMessage)
+	default:
+		return status.New(code, code.String())
+	}
 }
 
 func appErrorStatus(e errs.AppError) *status.Status {

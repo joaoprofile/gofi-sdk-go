@@ -52,6 +52,9 @@ func orDefault(d, fallback time.Duration) time.Duration {
 
 type HttpServer interface {
 	Use(middleware ...Middleware)
+	// UseAuth sets the middleware of the private routes: those added from here
+	// on, and those already added without one. A private route left without auth
+	// answers 401 and makes ListenAndServe fail.
 	UseAuth(authMiddleware Middleware)
 	AddHandlers(handlers ...RouterHandler)
 	// ListenAndServe serves until SIGINT/SIGTERM or Shutdown, then fails
@@ -67,6 +70,7 @@ type HttpServer interface {
 type httpServer struct {
 	config *WSConfig
 	auth   Middleware
+	noAuth []*authSlot // private routes added before UseAuth
 	router *chi.Mux
 	stress Middleware // concurrency limiter applied per route; nil disables it
 
@@ -97,7 +101,7 @@ func NewServer(config *WSConfig) HttpServer {
 		config:     config,
 		router:     mux,
 		cors:       global,
-		preflights: newRoutePreflights(global),
+		preflights: newRoutePreflights(mux),
 	}
 	if !config.DisableCrossOriginProtection {
 		ws.csrf = crossOriginProtection(global.trusted)
@@ -147,7 +151,40 @@ func (ws *httpServer) Use(middlewares ...Middleware) {
 	}
 }
 
-func (ws *httpServer) UseAuth(authMiddleware Middleware) { ws.auth = authMiddleware }
+func (ws *httpServer) UseAuth(authMiddleware Middleware) {
+	ws.auth = authMiddleware
+	if authMiddleware == nil {
+		return
+	}
+	for _, slot := range ws.noAuth {
+		slot.bound = authMiddleware(slot.next)
+	}
+	ws.noAuth = nil
+}
+
+// authSlot holds the place of the auth middleware in the chain of a private
+// route added before UseAuth, and refuses every request until it is bound.
+type authSlot struct {
+	route string // "GET /orders/{id}", for the startup error
+	next  http.Handler
+	bound http.Handler
+}
+
+func (s *authSlot) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if s.bound == nil {
+		Error(w, http.StatusUnauthorized, errors.New("unauthorized"))
+		return
+	}
+	s.bound.ServeHTTP(w, r)
+}
+
+// checkAuth fails while a private route has no auth middleware.
+func (ws *httpServer) checkAuth() error {
+	if len(ws.noAuth) == 0 {
+		return nil
+	}
+	return fmt.Errorf("httpx: private route %s has no auth middleware: call UseAuth", ws.noAuth[0].route)
+}
 
 // AddHandlers registers every route on the root router under its full pattern.
 // Groups whose prefixes nest ("/orders" and "/orders/{id}") stay independent:
@@ -209,9 +246,15 @@ func (ws *httpServer) registerRoute(route *Route) {
 	}
 	pattern := routePattern(route.prefix, path)
 
-	// Auth: only applied to private routes when an auth middleware is registered.
-	if route.authentication && ws.auth != nil {
+	// Auth: private routes only. Without one yet, UseAuth fills the slot later.
+	switch {
+	case !route.authentication:
+	case ws.auth != nil:
 		h = ws.auth(h)
+	default:
+		slot := &authSlot{route: route.method + " " + pattern, next: h}
+		ws.noAuth = append(ws.noAuth, slot)
+		h = slot
 	}
 
 	// CSRF and the route's CORS policy run before auth.
@@ -258,8 +301,8 @@ func (ws *httpServer) routeWriteTimeout(route *Route) time.Duration {
 
 // crossOrigin wraps h with the CSRF check and, when the route has its own
 // CORS policy, with that policy, which replaces the global one (preflights
-// included) and alone sets the origins trusted by the CSRF check. A route
-// policy with AnyOrigin skips the CSRF check.
+// included) and alone sets the origins trusted by the CSRF check. With
+// AnyOrigin, only private routes called with ambient credentials are checked.
 func (ws *httpServer) crossOrigin(route *Route, path, pattern string, h http.Handler) http.Handler {
 	if route.corsConfig == nil {
 		if ws.csrf != nil {
@@ -272,13 +315,44 @@ func (ws *httpServer) crossOrigin(route *Route, path, pattern string, h http.Han
 	if path == "/" && pattern != "/" {
 		ws.preflights.add(pattern+"/", route.method, policy) // chi serves both
 	}
-	// A route open to any origin carries no credentials (CorsConfig.Validate forbids
-	// both), so a cross-site request has no ambient authority to abuse: it is the
-	// route's purpose (an embedded widget, a public API) and needs no CSRF check.
-	if ws.csrf != nil && !policy.anyOrigin {
+	switch {
+	case ws.csrf == nil:
+	case !policy.anyOrigin:
 		h = crossOriginProtection(policy.trusted).Handler(h)
+	case route.authentication:
+		h = checkAmbient(crossOriginProtection(policy.trusted).Handler(h), h)
 	}
+	// A public route open to any origin has no authority to abuse: cross-site
+	// calls are its purpose (an embedded widget, a public API).
 	return routeCORS(policy)(h)
+}
+
+// checkAmbient sends requests carrying ambient credentials to checked and the
+// others to next. CORS keeps credentials out of the responses a page can read,
+// but the browser still attaches cookies to the cross-site form posts it sends
+// without a preflight; a token set by the caller's own code is not ambient.
+func checkAmbient(checked, next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if ambientCredentials(r) {
+			checked.ServeHTTP(w, r)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+// ambientCredentials reports credentials a browser attaches on its own:
+// cookies, a client certificate, or HTTP authentication it has cached.
+func ambientCredentials(r *http.Request) bool {
+	if r.Header.Get("Cookie") != "" || (r.TLS != nil && len(r.TLS.PeerCertificates) > 0) {
+		return true
+	}
+	scheme, _, _ := strings.Cut(r.Header.Get("Authorization"), " ")
+	switch strings.ToLower(scheme) {
+	case "basic", "digest", "negotiate", "ntlm":
+		return true
+	}
+	return false
 }
 
 // routePattern joins prefix and path the way chi reports them: the root of a
@@ -328,6 +402,9 @@ func (ws *httpServer) Shutdown(ctx context.Context) error {
 // serve runs until ctx is done, then fails readiness, waits DrainDelay and shuts
 // down gracefully within ShutdownTimeout.
 func (ws *httpServer) serve(ctx context.Context) error {
+	if err := ws.checkAuth(); err != nil {
+		return err
+	}
 	if ws.config.H2C && ws.config.TLS != nil {
 		return errors.New("httpx: H2C and TLS are mutually exclusive (TLS already negotiates HTTP/2)")
 	}

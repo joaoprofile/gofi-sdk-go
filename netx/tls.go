@@ -29,9 +29,11 @@ type TLSConfig struct {
 	ClientCAFile string
 
 	// ClientAuth defaults to tls.RequireAndVerifyClientCert when ClientCAFile
-	// is set, tls.NoClientCert otherwise. With mTLS required, probes must
-	// present a client certificate too; kubelet httpGet probes cannot, so use
-	// tcpSocket/exec probes or a separate plain listener for them.
+	// is set, tls.NoClientCert otherwise. With a ClientCAFile, the modes that
+	// do not verify (RequestClientCert, RequireAnyClientCert) are an error.
+	// With mTLS required, probes must present a client certificate too; kubelet
+	// httpGet probes cannot, so use tcpSocket/exec probes or a separate plain
+	// listener for them.
 	ClientAuth tls.ClientAuthType
 }
 
@@ -77,8 +79,12 @@ func serverTLSConfig(c *TLSConfig) (*tls.Config, error) {
 			return nil, err
 		}
 		cfg.ClientCAs = pool
-		if cfg.ClientAuth == tls.NoClientCert {
+		switch cfg.ClientAuth {
+		case tls.NoClientCert:
 			cfg.ClientAuth = tls.RequireAndVerifyClientCert
+		case tls.RequestClientCert, tls.RequireAnyClientCert:
+			// Any self-signed certificate would pass and the CA never be used.
+			return nil, fmt.Errorf("netx: TLS ClientAuth %s does not verify certificates against ClientCAFile: use VerifyClientCertIfGiven or RequireAndVerifyClientCert", cfg.ClientAuth)
 		}
 	}
 	if cfg.ClientCAs == nil && (cfg.ClientAuth == tls.VerifyClientCertIfGiven || cfg.ClientAuth == tls.RequireAndVerifyClientCert) {

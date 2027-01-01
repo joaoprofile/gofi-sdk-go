@@ -2,6 +2,7 @@ package grpcx
 
 import (
 	"context"
+	"fmt"
 	"log/slog"
 	"maps"
 	"strings"
@@ -110,7 +111,9 @@ func (h *healthService) result(ctx context.Context) bool {
 	}
 }
 
-func (h *healthService) runChecks(ctx context.Context) bool {
+// runChecks runs every check concurrently and reports whether all passed; a
+// check still running at CheckTimeout counts as failed.
+func (h *healthService) runChecks(parent context.Context) bool {
 	h.checksMu.RLock()
 	checks := maps.Clone(h.checks)
 	h.checksMu.RUnlock()
@@ -118,21 +121,49 @@ func (h *healthService) runChecks(ctx context.Context) bool {
 		return true
 	}
 
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), orDefault(h.cfg.CheckTimeout, defaultCheckTimeout))
+	// Detached from the probe: a disconnecting client must not fail a shared round.
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(parent), orDefault(h.cfg.CheckTimeout, defaultCheckTimeout))
 	defer cancel()
 
-	var (
-		wg     sync.WaitGroup
-		failed atomic.Bool
-	)
-	for name, check := range checks {
-		wg.Go(func() {
-			if err := check(ctx); err != nil {
-				failed.Store(true)
-				logging.FromContext(ctx).Warn("readiness check failed", slog.String("check", name), slog.Any("error", err))
-			}
-		})
+	type result struct {
+		name string
+		err  error
 	}
-	wg.Wait()
-	return !failed.Load()
+	results := make(chan result, len(checks)) // buffered: a late check never blocks
+	for name, check := range checks {
+		go func() { results <- result{name, safeCheck(ctx, check)} }()
+	}
+
+	ok := true
+	for range len(checks) {
+		select {
+		case res := <-results:
+			delete(checks, res.name)
+			if res.err != nil {
+				ok = false
+				logCheckFailure(parent, res.name, res.err)
+			}
+		case <-ctx.Done():
+			for name := range checks {
+				logCheckFailure(parent, name, ctx.Err())
+			}
+			return false
+		}
+	}
+	return ok
+}
+
+// safeCheck runs check, turning a panic into an error: its goroutine is out of
+// reach of the recovery interceptor.
+func safeCheck(ctx context.Context, check func(context.Context) error) (err error) {
+	defer func() {
+		if rec := recover(); rec != nil {
+			err = fmt.Errorf("readiness check panicked: %v", rec)
+		}
+	}()
+	return check(ctx)
+}
+
+func logCheckFailure(ctx context.Context, name string, err error) {
+	logging.FromContext(ctx).Warn("readiness check failed", slog.String("check", name), slog.Any("error", err))
 }

@@ -1,19 +1,24 @@
 package grpcx
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"fmt"
+	"log/slog"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/genproto/googleapis/rpc/errdetails"
+	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 
 	"github.com/joaoprofile/gofi-sdk-go/base/errs"
+	"github.com/joaoprofile/gofi-sdk-go/obs/logging"
 )
 
 func TestKindOf(t *testing.T) {
@@ -127,4 +132,45 @@ func TestTooManyRequests_MapsToResourceExhaustedAndKeepsItsKindOverTheWire(t *te
 	back, ok := FromError(st)
 	require.True(t, ok)
 	assert.Equal(t, errs.KindTooManyRequests, back.Kind, "ResourceExhausted alone reads as an external failure; the ErrorInfo restores the kind")
+}
+
+// Regression: a wrapped status kept the text of the whole chain, so internal
+// names and addresses reached the caller.
+func TestStatus_WrappedStatusHidesTheCause(t *testing.T) {
+	down := status.Error(codes.Unavailable, "dial tcp 10.0.0.3:9090: refused")
+	got := status.Convert(Status(fmt.Errorf("load user from shard 7: %w", down)))
+	assert.Equal(t, codes.Unavailable, got.Code(), "the code is kept")
+	assert.Equal(t, "Unavailable", got.Message())
+
+	internal := status.Convert(Status(fmt.Errorf("x: %w", status.Error(codes.Internal, "secret"))))
+	assert.Equal(t, internalMessage, internal.Message())
+
+	// A status written by grpcx carries a message meant for callers.
+	app := Status(errs.AppError{Kind: errs.KindConflict, Code: "TAKEN", Message: "name taken"})
+	back, ok := FromError(Status(fmt.Errorf("call billing at 10.0.0.9: %w", app)))
+	require.True(t, ok)
+	assert.Equal(t, "TAKEN", back.Code)
+	assert.Equal(t, "name taken", back.Message)
+}
+
+func TestServer_WrappedStatusIsLoggedNotReturned(t *testing.T) {
+	logs := captureLogs(t)
+	_, err := errorsUnary(context.Background(), nil, &grpc.UnaryServerInfo{FullMethod: echoMethod}, func(context.Context, any) (any, error) {
+		return nil, fmt.Errorf("load user from shard 7: %w", status.Error(codes.NotFound, "row 42"))
+	})
+	assert.Equal(t, codes.NotFound, status.Code(err))
+	assert.NotContains(t, err.Error(), "shard 7")
+	assert.Contains(t, logs.String(), "load user from shard 7", "the full cause is logged")
+	assert.Contains(t, logs.String(), "row 42")
+}
+
+// captureLogs routes the global logger to a buffer for the rest of the test.
+func captureLogs(t *testing.T) *bytes.Buffer {
+	t.Helper()
+	var buf bytes.Buffer
+	prev := slog.Default()
+	logging.ResetForTesting() // logging.FromContext falls back to slog.Default
+	slog.SetDefault(slog.New(slog.NewJSONHandler(&buf, nil)))
+	t.Cleanup(func() { slog.SetDefault(prev); logging.ResetForTesting() })
+	return &buf
 }

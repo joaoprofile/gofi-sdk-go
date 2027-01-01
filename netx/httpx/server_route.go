@@ -137,7 +137,8 @@ type WSConfig struct {
 	// by Sec-Fetch-Site/Origin) except from the origins its CORS policy
 	// allows; same-origin requests and clients sending neither header pass.
 	// A route whose own policy allows AnyOrigin (never with credentials) is
-	// not checked.
+	// checked only when it is private and the request carries credentials the
+	// browser attaches on its own: cookies, a client certificate or Basic auth.
 	DisableCrossOriginProtection bool
 
 	// HSTS configures Strict-Transport-Security; it is only sent over TLS or
@@ -266,10 +267,13 @@ func addRoute(isPrivateRoute bool, prefix string, builders ...*RouteBuilder) []*
 	return routes
 }
 
+// PrivateRoutes builds routes that run behind the middleware set with
+// HttpServer.UseAuth; without one the server refuses to start.
 func PrivateRoutes(prefix string, builders ...*RouteBuilder) []*Route {
 	return addRoute(true, prefix, builders...)
 }
 
+// PublicRoutes builds routes served without authentication.
 func PublicRoutes(prefix string, builders ...*RouteBuilder) []*Route {
 	return addRoute(false, prefix, builders...)
 }

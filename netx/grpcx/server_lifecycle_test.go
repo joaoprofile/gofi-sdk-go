@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/assert"
@@ -162,4 +163,38 @@ func TestHealth_ProbeGivesUpWhileChecksRun(t *testing.T) {
 
 	close(release)
 	assert.Equal(t, grpc_health_v1.HealthCheckResponse_SERVING, (<-first).GetStatus())
+}
+
+// Regression: the checks run in their own goroutines, out of reach of the
+// recovery interceptor, so a panicking one took the process down.
+func TestHealth_PanickingCheckFailsTheProbe(t *testing.T) {
+	h := newHealthService(HealthConfig{})
+	h.setReady(true)
+	h.addCheck("boom", func(context.Context) error { panic("boom") })
+	resp, err := h.Check(context.Background(), &grpc_health_v1.HealthCheckRequest{})
+	require.NoError(t, err)
+	assert.Equal(t, grpc_health_v1.HealthCheckResponse_NOT_SERVING, resp.GetStatus())
+}
+
+// Regression: a check that ignores its ctx blocked every probe forever.
+func TestHealth_CheckTimeoutBoundsChecksThatIgnoreContext(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		h := newHealthService(HealthConfig{CheckTimeout: 50 * time.Millisecond})
+		h.setReady(true)
+		release := make(chan struct{})
+		defer close(release)
+		h.addCheck("stuck", func(context.Context) error { <-release; return nil })
+
+		got := make(chan *grpc_health_v1.HealthCheckResponse, 1)
+		go func() {
+			resp, _ := h.Check(context.Background(), &grpc_health_v1.HealthCheckRequest{})
+			got <- resp
+		}()
+		select {
+		case resp := <-got:
+			assert.Equal(t, grpc_health_v1.HealthCheckResponse_NOT_SERVING, resp.GetStatus())
+		case <-time.After(time.Second):
+			t.Error("the probe outlived CheckTimeout")
+		}
+	})
 }

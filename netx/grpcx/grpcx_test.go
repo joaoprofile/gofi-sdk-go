@@ -386,3 +386,52 @@ func writeSelfSigned(t *testing.T) (certFile, keyFile string) {
 	require.NoError(t, os.WriteFile(keyFile, pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: keyDER}), 0o600))
 	return certFile, keyFile
 }
+
+// Regression: a full method name was matched as a prefix, so listing
+// "/iam.Auth/Login" also opened "/iam.Auth/LoginAs".
+func TestAuthConfig_PublicMethodsMatchExactly(t *testing.T) {
+	a := &AuthConfig{PublicMethods: []string{"/iam.Auth/Login", "/pkg.Public/", "/grpc.reflection.", "", "/"}}
+	for method, want := range map[string]bool{
+		"/iam.Auth/Login":              true,
+		"/iam.Auth/LoginAs":            false,
+		"/iam.Auth/Logout":             false,
+		"/pkg.Public/Any":              true,
+		"/pkg.PublicAdmin/Any":         false,
+		"/grpc.reflection.v1.S/Info":   true,
+		"/grpc.health.v1.Health/Check": true,
+	} {
+		assert.Equal(t, want, a.public(method), method)
+	}
+}
+
+// Regression: an empty entry (a trailing comma in a list) made every method public.
+func TestServerConfig_RejectsEmptyPublicMethod(t *testing.T) {
+	for _, entry := range []string{"", "  ", "/"} {
+		err := ServerConfig{Addr: ":1", Auth: goodTokenAuth("/pkg.Public/", entry)}.Validate()
+		assert.ErrorContains(t, err, "PublicMethods")
+	}
+	assert.NoError(t, ServerConfig{Addr: ":1", Auth: goodTokenAuth("/pkg.Public/")}.Validate())
+}
+
+// Regression: 0 meant no limit, so one connection could open unbounded handlers.
+func TestServerConfig_LimitsConcurrentStreamsByDefault(t *testing.T) {
+	assert.Equal(t, uint32(DefaultMaxConcurrentStreams), ServerConfig{}.maxConcurrentStreams())
+	assert.Equal(t, uint32(1000), ServerConfig{MaxConcurrentStreams: 1000}.maxConcurrentStreams())
+
+	started, release := make(chan struct{}, 2), make(chan struct{})
+	_, addr := startServer(t, ServerConfig{MaxConcurrentStreams: 1}, echoFunc(func(_ context.Context, in *wrapperspb.StringValue) (*wrapperspb.StringValue, error) {
+		started <- struct{}{}
+		<-release
+		return in, nil
+	}))
+	conn := dial(t, addr, ClientConfig{})
+	first := make(chan error, 1)
+	go func() { _, err := callEcho(context.Background(), conn, "x"); first <- err }()
+	<-started
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	_, err := callEcho(ctx, conn, "x")
+	assert.Equal(t, codes.DeadlineExceeded, status.Code(err), "the second stream waits for a slot")
+	close(release)
+	assert.NoError(t, <-first)
+}

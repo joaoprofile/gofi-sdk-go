@@ -3,7 +3,10 @@ package httpx
 import (
 	"errors"
 	"fmt"
+	"net/http"
+	"syscall"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -121,4 +124,30 @@ func TestFromError_WrappedHttpError_IsExtracted(t *testing.T) {
 	// ParseError will fail (not valid JSON), so it returns a default 500.
 	assert.NotNil(t, result)
 	assert.Equal(t, 500, result.Status)
+}
+
+// Regression: *url.Error prints the whole URL, so an API key in the query
+// reached the logs on every retry and the returned error.
+func TestClient_NetworkErrorHidesTheQuery(t *testing.T) {
+	logs := captureLogs(t)
+	c, err := NewClient(&HttpClientConfig{BaseURL: "http://127.0.0.1:1", Retries: 1, RetrySleep: time.Millisecond})
+	require.NoError(t, err)
+	_, err = NewRequest[map[string]any](t.Context(), c, http.MethodGet, "/v1/items?api_key=TOPSECRET").Execute()
+	require.Error(t, err)
+
+	assert.Contains(t, logs.String(), "retrying after network error")
+	for e := err; e != nil; e = errors.Unwrap(e) {
+		assert.NotContains(t, e.Error(), "TOPSECRET")
+	}
+	assert.NotContains(t, logs.String(), "TOPSECRET")
+	assert.Contains(t, err.Error(), "127.0.0.1:1/v1/items", "the target stays readable")
+	assert.ErrorIs(t, err, syscall.ECONNREFUSED, "the cause is still reachable")
+
+	_, err = NewRequest[map[string]any](t.Context(), c, http.MethodGet, "/%zz?api_key=TOPSECRET").Execute()
+	require.Error(t, err)
+	assert.NotContains(t, err.Error(), "TOPSECRET")
+	c.BaseURL += "/v1"
+	_, err = NewRequest[map[string]any](t.Context(), c, http.MethodGet, "/../admin?api_key=TOPSECRET").Execute()
+	assert.ErrorIs(t, err, ErrURLOutsideBase)
+	assert.NotContains(t, err.Error(), "TOPSECRET")
 }

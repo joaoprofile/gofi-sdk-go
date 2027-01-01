@@ -156,7 +156,7 @@ func peerAddr(ctx context.Context) string {
 // --- error mapping ---
 
 // errorsUnary converts what the handler returns with Status, logging the
-// cause of errors that become Internal (the caller never sees it).
+// causes the caller never sees.
 func errorsUnary(ctx context.Context, req any, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (any, error) {
 	resp, err := handler(ctx, req)
 	return resp, mapError(ctx, info.FullMethod, err)
@@ -171,8 +171,17 @@ func mapError(ctx context.Context, method string, err error) error {
 		return nil
 	}
 	mapped := Status(err)
-	if status.Code(mapped) == codes.Internal && mapped != err {
-		logging.FromContext(ctx).Error("gRPC handler error",
+	level, hidden := slog.LevelError, false
+	if mapped != err {
+		switch code := status.Code(mapped); code {
+		case codes.Internal, codes.Unknown:
+			hidden = true
+		default:
+			level, hidden = slog.LevelWarn, wrapsStatus(err)
+		}
+	}
+	if hidden {
+		logging.FromContext(ctx).LogAttrs(ctx, level, "gRPC handler error",
 			slog.String("request_id", netx.GetRequestID(ctx)),
 			slog.String("method", method),
 			slog.Any("error", err),
@@ -189,10 +198,22 @@ type contextStream struct {
 
 func (s *contextStream) Context() context.Context { return s.ctx }
 
-// methodHasPrefix reports whether method starts with any of the prefixes.
-func methodHasPrefix(method string, prefixes []string) bool {
-	for _, p := range prefixes {
-		if strings.HasPrefix(method, p) {
+// namesNothing reports an entry such as "" or "/", which would match every
+// method.
+func namesNothing(entry string) bool { return strings.Trim(entry, " /.") == "" }
+
+// matchesMethod reports whether an entry names method exactly or, when it ends
+// in "/" or ".", its service or package. A plain prefix would make
+// "/pkg.Svc/Get" open "/pkg.Svc/GetSecret" too.
+func matchesMethod(method string, entries []string) bool {
+	for _, e := range entries {
+		if namesNothing(e) {
+			continue
+		}
+		if e == method {
+			return true
+		}
+		if (strings.HasSuffix(e, "/") || strings.HasSuffix(e, ".")) && strings.HasPrefix(method, e) {
 			return true
 		}
 	}

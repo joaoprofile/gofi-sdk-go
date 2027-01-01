@@ -49,19 +49,40 @@ func exposeCause(r *http.Request) bool {
 }
 
 // responseWriter wraps http.ResponseWriter to capture the status code written
-// by the handler so the logging middleware can evaluate it after the fact.
+// by the handler, for the logging middleware, and whether a response that
+// looks successful started, for Recoverer.
 type responseWriter struct {
 	http.ResponseWriter
 	statusCode int
+	wrote      bool
+}
+
+// newResponseWriter returns w itself when it is already wrapped.
+func newResponseWriter(w http.ResponseWriter) *responseWriter {
+	if rw, ok := w.(*responseWriter); ok {
+		return rw
+	}
+	return &responseWriter{ResponseWriter: w, statusCode: http.StatusOK}
 }
 
 func (rw *responseWriter) WriteHeader(code int) {
 	rw.statusCode = code
+	// Informational responses (1xx) leave the final one still to be written, and
+	// a bare 5xx (the 504 of a timed-out route) already reports the failure.
+	if (code >= http.StatusOK && code < http.StatusInternalServerError) || code == http.StatusSwitchingProtocols {
+		rw.wrote = true
+	}
 	rw.ResponseWriter.WriteHeader(code)
+}
+
+func (rw *responseWriter) Write(p []byte) (int, error) {
+	rw.wrote = true
+	return rw.ResponseWriter.Write(p)
 }
 
 // Flush keeps streaming responses (SSE, chunked) working behind the logger.
 func (rw *responseWriter) Flush() {
+	rw.wrote = true
 	_ = http.NewResponseController(rw.ResponseWriter).Flush()
 }
 
@@ -83,7 +104,7 @@ func LoggingMiddleware() Middleware {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			start := time.Now()
-			rw := &responseWriter{ResponseWriter: w, statusCode: http.StatusOK}
+			rw := newResponseWriter(w)
 
 			ctx := r.Context()
 			reqID := netx.GetRequestID(ctx)

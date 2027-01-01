@@ -309,15 +309,14 @@ func isOriginShape(u *url.URL) bool {
 }
 
 // routePreflights holds the policies of routes with their own CORS, by chi
-// pattern and method; other methods on those paths keep the global policy.
+// pattern and method; every other route keeps the global policy.
 type routePreflights struct {
-	mux    *chi.Mux // patterns only, for matching
-	global *corsPolicy
+	router *chi.Mux // the server's: a preflight matches the route its request would
 	paths  map[string]map[string]*corsPolicy
 }
 
-func newRoutePreflights(global *corsPolicy) *routePreflights {
-	return &routePreflights{mux: chi.NewMux(), global: global, paths: map[string]map[string]*corsPolicy{}}
+func newRoutePreflights(router *chi.Mux) *routePreflights {
+	return &routePreflights{router: router, paths: map[string]map[string]*corsPolicy{}}
 }
 
 func (rp *routePreflights) add(pattern, method string, p *corsPolicy) {
@@ -325,13 +324,12 @@ func (rp *routePreflights) add(pattern, method string, p *corsPolicy) {
 	if !ok {
 		methods = map[string]*corsPolicy{}
 		rp.paths[pattern] = methods
-		rp.mux.Method(http.MethodOptions, pattern, http.NotFoundHandler())
 	}
 	methods[method] = p
 }
 
-// lookup returns the preflight policy for r, or nil when its path has no
-// route with its own CORS.
+// lookup returns the preflight policy for r, or nil when the route of the
+// requested method has no CORS of its own.
 func (rp *routePreflights) lookup(r *http.Request) *corsPolicy {
 	if len(rp.paths) == 0 {
 		return nil
@@ -340,14 +338,8 @@ func (rp *routePreflights) lookup(r *http.Request) *corsPolicy {
 	if path == "" {
 		path = r.URL.Path
 	}
-	methods, ok := rp.paths[rp.mux.Find(chi.NewRouteContext(), http.MethodOptions, path)]
-	if !ok {
-		return nil
-	}
-	if p, ok := methods[r.Header.Get(headerACRM)]; ok {
-		return p
-	}
-	return rp.global
+	method := r.Header.Get(headerACRM)
+	return rp.paths[rp.router.Find(chi.NewRouteContext(), method, path)][method]
 }
 
 // crossOriginProtection trusts the given exact origins; malformed ones are

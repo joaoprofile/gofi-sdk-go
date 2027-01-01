@@ -107,20 +107,36 @@ func joinBaseURL(base, path string) (string, error) {
 	}
 	b, err := url.Parse(base)
 	if err != nil {
-		return joined, err
+		return joined, withoutQuery(err)
 	}
 	u, err := url.Parse(joined)
 	if err != nil {
-		return joined, err
+		return joined, withoutQuery(err)
 	}
 	// Decoded paths, so %2e%2e and %2f cannot hide a dot-segment.
 	basePath := strings.TrimSuffix(b.Path, "/")
 	cleaned := pathpkg.Clean("/" + u.Path)
 	if u.Scheme != b.Scheme || u.Host != b.Host || u.User.String() != b.User.String() ||
 		(cleaned != basePath && !strings.HasPrefix(cleaned, basePath+"/")) {
-		return joined, fmt.Errorf("%w: %q", ErrURLOutsideBase, path)
+		return joined, fmt.Errorf("%w: %q", ErrURLOutsideBase, cutQuery(path))
 	}
 	return joined, nil
+}
+
+// withoutQuery drops the query and fragment from the URL a *url.Error prints:
+// some APIs take their key there, and these errors reach logs and callers.
+func withoutQuery(err error) error {
+	if ue, ok := errors.AsType[*url.Error](err); ok {
+		return &url.Error{Op: ue.Op, URL: cutQuery(ue.URL), Err: ue.Err}
+	}
+	return err
+}
+
+func cutQuery(u string) string {
+	if i := strings.IndexAny(u, "?#"); i >= 0 {
+		return u[:i]
+	}
+	return u
 }
 
 func (r *Request[T]) SetHeader(key, value string) {
@@ -288,7 +304,7 @@ func (r *Request[T]) createHttpRequest(bodyResult *RequestBodyResult) (*http.Req
 	}
 	req, err := http.NewRequestWithContext(r.context(), r.HttpMethod, r.Url, bodyResult.Reader)
 	if err != nil {
-		return nil, fmt.Errorf(ErrFailedToCreateRequest, err)
+		return nil, fmt.Errorf(ErrFailedToCreateRequest, withoutQuery(err))
 	}
 
 	// Headers go first so the signature covers them.
@@ -327,6 +343,7 @@ func (r *Request[T]) executeWithRetries(bodyResult *RequestBodyResult) (*http.Re
 
 		resp, err := r.Client.Client.Do(req)
 		if err != nil {
+			err = withoutQuery(err)
 			if errors.Is(err, ErrRedirectBlocked) {
 				return nil, fmt.Errorf(ErrOnExecuteRequest, err)
 			}

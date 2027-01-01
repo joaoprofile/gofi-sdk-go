@@ -21,16 +21,17 @@ type TokenValidator func(ctx context.Context, token string) (context.Context, er
 type AuthConfig struct {
 	// Validate checks the token from the "authorization: Bearer" metadata.
 	Validate TokenValidator
-	// PublicMethods are full-method prefixes served without a token
-	// ("/pkg.Service/Method" or "/pkg.Service/"). Health checks are always
-	// public; reflection is public only when listed here.
+	// PublicMethods are the full methods served without a token
+	// ("/pkg.Service/Method", matched exactly). An entry ending in "/" or "."
+	// covers a whole service ("/pkg.Service/") or package ("/pkg."). Health
+	// checks are always public; reflection is public only when listed here.
 	PublicMethods []string
 }
 
 const unauthenticatedMessage = "unauthenticated"
 
 func (a *AuthConfig) public(method string) bool {
-	return isHealthMethod(method) || methodHasPrefix(method, a.PublicMethods)
+	return isHealthMethod(method) || matchesMethod(method, a.PublicMethods)
 }
 
 func authUnary(a *AuthConfig) grpc.UnaryServerInterceptor {

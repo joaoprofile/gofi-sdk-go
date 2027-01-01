@@ -122,3 +122,35 @@ func TestRootPrefixRoutes(t *testing.T) {
 		}
 	}
 }
+
+// Regression: an any-origin policy turned the CSRF check off even on private
+// routes, where a cross-site form post arrives with the user's cookies.
+func TestCrossOriginProtection_AnyOriginPrivateRoute(t *testing.T) {
+	ws := NewServer(&WSConfig{}).(*httpServer)
+	ws.UseAuth(func(next http.Handler) http.Handler { return next })
+	ws.AddHandlers(&plainRouterHandler{routes: PrivateRoutes("/", POST("/open").
+		To(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusNoContent) }).
+		Cors(&CorsConfig{AllowedOrigins: []string{AnyOrigin}}))})
+
+	for _, tc := range []struct {
+		name, header, value, fetchSite string
+		want                           int
+	}{
+		{"cookie from another site", "Cookie", "sid=1", "cross-site", http.StatusForbidden},
+		{"basic auth from another site", "Authorization", "Basic dTpw", "cross-site", http.StatusForbidden},
+		{"cookie from the same origin", "Cookie", "sid=1", "same-origin", http.StatusNoContent},
+		// The browser never attaches these on its own: the page sent them.
+		{"bearer token from another site", "Authorization", "Bearer t", "cross-site", http.StatusNoContent},
+		{"API key from another site", "X-API-Key", "k", "cross-site", http.StatusNoContent},
+	} {
+		r := httptest.NewRequest(http.MethodPost, "/open", strings.NewReader("a=b"))
+		r.Header.Set("Origin", "https://evil.test")
+		r.Header.Set("Sec-Fetch-Site", tc.fetchSite)
+		r.Header.Set(tc.header, tc.value)
+		w := httptest.NewRecorder()
+		ws.router.ServeHTTP(w, r)
+		if w.Code != tc.want {
+			t.Errorf("%s: %d, want %d", tc.name, w.Code, tc.want)
+		}
+	}
+}
