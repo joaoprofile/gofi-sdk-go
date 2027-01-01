@@ -5,8 +5,8 @@ go 1.27.5
 require (
 	github.com/IBM/sarama v1.47.0
 	github.com/google/uuid v1.6.0
-	github.com/joaoprofile/gofi-sdk-go/msq v0.2.29
-	github.com/joaoprofile/gofi-sdk-go/obs v0.2.29
+	github.com/joaoprofile/gofi-sdk-go/msq v0.3.0
+	github.com/joaoprofile/gofi-sdk-go/obs v0.3.0
 	github.com/stretchr/testify v1.12.1
 	github.com/xdg-go/scram v1.2.0
 )
@@ -24,7 +24,7 @@ require (
 	github.com/jcmturner/gofork v1.7.6 // indirect
 	github.com/jcmturner/gokrb5/v8 v8.4.4 // indirect
 	github.com/jcmturner/rpc/v2 v2.0.3 // indirect
-	github.com/joaoprofile/gofi-sdk-go/base v0.2.29 // indirect
+	github.com/joaoprofile/gofi-sdk-go/base v0.3.0 // indirect
 	github.com/klauspost/compress v1.20.2 // indirect
 	github.com/pierrec/lz4/v4 v4.1.25 // indirect
 	github.com/rcrowley/go-metrics v0.0.0-20250401214520-65e299d6c5c9 // indirect

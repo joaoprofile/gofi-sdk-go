@@ -4,9 +4,9 @@ go 1.27.5
 
 require (
 	github.com/google/uuid v1.6.0
-	github.com/joaoprofile/gofi-sdk-go/base/cloud/oci v0.2.29
-	github.com/joaoprofile/gofi-sdk-go/msq v0.2.29
-	github.com/joaoprofile/gofi-sdk-go/obs v0.2.29
+	github.com/joaoprofile/gofi-sdk-go/base/cloud/oci v0.3.0
+	github.com/joaoprofile/gofi-sdk-go/msq v0.3.0
+	github.com/joaoprofile/gofi-sdk-go/obs v0.3.0
 	github.com/oracle/oci-go-sdk/v65 v65.112.0
 	github.com/stretchr/testify v1.12.1
 )
@@ -16,7 +16,7 @@ require (
 	github.com/go-logr/logr v1.4.4 // indirect
 	github.com/go-logr/stdr v1.2.2 // indirect
 	github.com/gofrs/flock v0.10.0 // indirect
-	github.com/joaoprofile/gofi-sdk-go/base v0.2.29 // indirect
+	github.com/joaoprofile/gofi-sdk-go/base v0.3.0 // indirect
 	github.com/sony/gobreaker v0.5.0 // indirect
 	github.com/youmark/pkcs8 v0.0.0-20240726163527-a2c0da244d78 // indirect
 	go.opentelemetry.io/auto/sdk v1.2.1 // indirect

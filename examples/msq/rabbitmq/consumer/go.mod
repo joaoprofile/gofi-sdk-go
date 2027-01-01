@@ -3,10 +3,10 @@ module github.com/joaoprofile/gofi-sdk-go/examples/msq/rabbitmq/consumer
 go 1.27.5
 
 require (
-	github.com/joaoprofile/gofi-sdk-go/gofi v0.2.29
-	github.com/joaoprofile/gofi-sdk-go/msq v0.2.29
-	github.com/joaoprofile/gofi-sdk-go/msq/provider/rabbitmq v0.2.29
-	github.com/joaoprofile/gofi-sdk-go/obs v0.2.29
+	github.com/joaoprofile/gofi-sdk-go/gofi v0.3.0
+	github.com/joaoprofile/gofi-sdk-go/msq v0.3.0
+	github.com/joaoprofile/gofi-sdk-go/msq/provider/rabbitmq v0.3.0
+	github.com/joaoprofile/gofi-sdk-go/obs v0.3.0
 )
 
 require (
@@ -14,7 +14,7 @@ require (
 	github.com/go-logr/logr v1.4.4 // indirect
 	github.com/go-logr/stdr v1.2.2 // indirect
 	github.com/google/uuid v1.6.0 // indirect
-	github.com/joaoprofile/gofi-sdk-go/base v0.2.29 // indirect
+	github.com/joaoprofile/gofi-sdk-go/base v0.3.0 // indirect
 	github.com/joho/godotenv v1.5.1 // indirect
 	github.com/rabbitmq/amqp091-go v1.14.0 // indirect
 	go.opentelemetry.io/auto/sdk v1.2.1 // indirect

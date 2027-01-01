@@ -3,10 +3,10 @@ module github.com/joaoprofile/gofi-sdk-go/examples/msq/kafka/consumer
 go 1.27.5
 
 require (
-	github.com/joaoprofile/gofi-sdk-go/gofi v0.2.29
-	github.com/joaoprofile/gofi-sdk-go/msq v0.2.29
-	github.com/joaoprofile/gofi-sdk-go/msq/provider/kafka v0.2.29
-	github.com/joaoprofile/gofi-sdk-go/obs v0.2.29
+	github.com/joaoprofile/gofi-sdk-go/gofi v0.3.0
+	github.com/joaoprofile/gofi-sdk-go/msq v0.3.0
+	github.com/joaoprofile/gofi-sdk-go/msq/provider/kafka v0.3.0
+	github.com/joaoprofile/gofi-sdk-go/obs v0.3.0
 )
 
 require (
@@ -24,7 +24,7 @@ require (
 	github.com/jcmturner/gofork v1.7.6 // indirect
 	github.com/jcmturner/gokrb5/v8 v8.4.4 // indirect
 	github.com/jcmturner/rpc/v2 v2.0.3 // indirect
-	github.com/joaoprofile/gofi-sdk-go/base v0.2.29 // indirect
+	github.com/joaoprofile/gofi-sdk-go/base v0.3.0 // indirect
 	github.com/joho/godotenv v1.5.1 // indirect
 	github.com/klauspost/compress v1.20.2 // indirect
 	github.com/pierrec/lz4/v4 v4.1.25 // indirect
