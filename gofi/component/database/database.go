@@ -103,12 +103,20 @@ func (c *Component) Start(_ context.Context, rt *gofi.Runtime) error {
 }
 
 // InsecureTransports reports a primary or replica on a non-local host whose
-// DATABASE_SSL_MODE does not verify the server. Injected pools are not checked.
+// DATABASE_SSL_MODE does not verify the server, and an empty DATABASE_HOST: a
+// local server is named explicitly. Injected pools are not checked.
 func (c *Component) InsecureTransports(env *environment.Environment) []gofi.InsecureTransport {
 	if c.injected {
 		return nil
 	}
 	var out []gofi.InsecureTransport
+	if env.DatabaseHost == "" {
+		out = append(out, gofi.InsecureTransport{
+			Resource: core.ResourceDatabase,
+			Setting:  "DATABASE_HOST",
+			Detail:   "no host is set, so the server and its TLS are the driver's choice",
+		})
+	}
 	for _, s := range insecureSettings(env) {
 		out = append(out, gofi.InsecureTransport{
 			Resource: core.ResourceDatabase,

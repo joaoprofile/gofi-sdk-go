@@ -5,6 +5,7 @@ package cache
 import (
 	"context"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/joaoprofile/gofi-sdk-go/base/environment"
@@ -82,7 +83,7 @@ func Shared(rt *gofi.Runtime) (redis.UniversalClient, error) {
 		ctx, cancel := context.WithTimeout(context.Background(), pingTimeout)
 		defer cancel()
 		if err := sqlncache.Ping(ctx); err != nil {
-			return nil, fmt.Errorf("redis %s: %w", env.CacheURI, err)
+			return nil, fmt.Errorf("redis %s: %w", hostOnly(env.CacheURI), err)
 		}
 		client := sqlncache.InstanceRedis()
 		rt.OnClose(func(context.Context) error { return sqlncache.Close() })
@@ -93,4 +94,18 @@ func Shared(rt *gofi.Runtime) (redis.UniversalClient, error) {
 		return nil, err
 	}
 	return v.(redis.UniversalClient), nil
+}
+
+// hostOnly drops the scheme, credentials, path and query of an address that
+// was given as a URL. It does not parse it: an invalid one may hold a secret.
+func hostOnly(addr string) string {
+	if strings.HasPrefix(addr, "/") {
+		return addr // unix socket
+	}
+	addr = addr[strings.LastIndexByte(addr, '@')+1:]
+	if _, rest, ok := strings.Cut(addr, "://"); ok {
+		addr = rest
+	}
+	host, _, _ := strings.Cut(addr, "/")
+	return host
 }

@@ -27,7 +27,8 @@ var clientAuthModes = map[string]tls.ClientAuthType{
 //   - HTTP_TLS_CLIENT_CA_FILE               → TLS.ClientCAFile (mTLS)
 //   - HTTP_TLS_CLIENT_AUTH                  → TLS.ClientAuth: none | request |
 //     require | verify_if_given | require_and_verify (default
-//     require_and_verify with a client CA, none without)
+//     require_and_verify with a client CA, none without; a client CA only
+//     accepts the two verify modes)
 //   - HTTP_TRUSTED_PROXIES                  → TrustedProxies (CSV of CIDRs, or "private")
 //   - HTTP_MAX_CONCURRENT                   → StressControl.DefaultMaxConcurrent
 //   - HTTP_ALLOWED_ORIGINS (ALLOWED_ORIGINS as fallback) → AllowedOrigins (CSV)
@@ -83,18 +84,20 @@ func tlsFromEnv(env *environment.Environment) (*netx.TLSConfig, error) {
 }
 
 // clientAuth parses HTTP_TLS_CLIENT_AUTH, rejecting modes that contradict
-// the presence of a client CA.
+// the presence of a client CA: the ones that do not verify would accept any
+// certificate and leave the CA unused.
 func clientAuth(mode string, hasCA bool) (tls.ClientAuthType, error) {
 	if mode == "" {
 		return tls.NoClientCert, nil // netx.ServerTLSConfig requires and verifies when a CA is set
 	}
 	auth, ok := clientAuthModes[mode]
+	verifies := auth == tls.VerifyClientCertIfGiven || auth == tls.RequireAndVerifyClientCert
 	switch {
 	case !ok:
 		return 0, fmt.Errorf("HTTP_TLS_CLIENT_AUTH=%q: want none, request, require, verify_if_given or require_and_verify", mode)
-	case auth == tls.NoClientCert && hasCA:
-		return 0, errors.New("HTTP_TLS_CLIENT_AUTH=none contradicts HTTP_TLS_CLIENT_CA_FILE")
-	case (auth == tls.VerifyClientCertIfGiven || auth == tls.RequireAndVerifyClientCert) && !hasCA:
+	case hasCA && !verifies:
+		return 0, fmt.Errorf("HTTP_TLS_CLIENT_AUTH=%s contradicts HTTP_TLS_CLIENT_CA_FILE: use verify_if_given or require_and_verify", mode)
+	case verifies && !hasCA:
 		return 0, fmt.Errorf("HTTP_TLS_CLIENT_AUTH=%s needs HTTP_TLS_CLIENT_CA_FILE", mode)
 	}
 	return auth, nil

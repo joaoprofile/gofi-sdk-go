@@ -46,17 +46,28 @@ func TestConfigFromEnv_AllowedOriginsFallback(t *testing.T) {
 func TestConfigFromEnv_ClientAuthModes(t *testing.T) {
 	for mode, want := range map[string]tls.ClientAuthType{
 		"":                   tls.NoClientCert,
-		"request":            tls.RequestClientCert,
-		"require":            tls.RequireAnyClientCert,
+		"verify_if_given":    tls.VerifyClientCertIfGiven,
 		"require_and_verify": tls.RequireAndVerifyClientCert,
 	} {
 		cfg, err := ConfigFromEnv(&environment.Environment{HTTPTLSCertFile: "c", HTTPTLSKeyFile: "k", HTTPTLSClientCAFile: "ca", HTTPTLSClientAuth: mode})
 		require.NoError(t, err, mode)
 		assert.Equal(t, want, cfg.TLS.ClientAuth, mode)
 	}
-	cfg, err := ConfigFromEnv(&environment.Environment{HTTPTLSCertFile: "c", HTTPTLSKeyFile: "k", HTTPTLSClientAuth: "none"})
-	require.NoError(t, err)
-	assert.Equal(t, tls.NoClientCert, cfg.TLS.ClientAuth)
+	for mode, want := range map[string]tls.ClientAuthType{
+		"none":    tls.NoClientCert,
+		"request": tls.RequestClientCert,
+		"require": tls.RequireAnyClientCert,
+	} {
+		env := environment.Environment{HTTPTLSCertFile: "c", HTTPTLSKeyFile: "k", HTTPTLSClientAuth: mode}
+		cfg, err := ConfigFromEnv(&env)
+		require.NoError(t, err, mode)
+		assert.Equal(t, want, cfg.TLS.ClientAuth, mode)
+
+		// Regression: with a CA these modes accepted certificates it did not sign.
+		env.HTTPTLSClientCAFile = "ca"
+		_, err = ConfigFromEnv(&env)
+		assert.ErrorContains(t, err, "contradicts HTTP_TLS_CLIENT_CA_FILE", mode)
+	}
 }
 
 func TestConfigFromEnv_Errors(t *testing.T) {

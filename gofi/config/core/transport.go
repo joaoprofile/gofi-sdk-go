@@ -20,6 +20,7 @@ const (
 	ResourceMessaging = "messaging"
 	ResourceOTLP      = "otlp"
 	ResourceBucket    = "bucket"
+	ResourceMail      = "mail"
 	// ResourceTLS is TLS_INSECURE_SKIP_VERIFY on http.DefaultTransport.
 	ResourceTLS = "tls"
 	// ResourceHTTP is the HTTP server served without TLS.
@@ -42,8 +43,8 @@ type InsecureTransport struct {
 }
 
 // InsecureTransports reports the process-wide settings that disable TLS
-// verification or send data in plaintext: TLS_INSECURE_SKIP_VERIFY and an
-// S3-compatible bucket endpoint over http. Components report their own.
+// verification or send data in plaintext: TLS_INSECURE_SKIP_VERIFY, a bucket
+// endpoint over http and MAIL_ENCRYPTION=none. Components report their own.
 func InsecureTransports(env *environment.Environment) []InsecureTransport {
 	var out []InsecureTransport
 	if env.TLSInsecureSkipVerify {
@@ -51,6 +52,9 @@ func InsecureTransports(env *environment.Environment) []InsecureTransport {
 	}
 	if bucketOverHTTP(env) {
 		out = append(out, InsecureTransport{ResourceBucket, "BUCKET_ENDPOINT / BUCKET_S3_USE_SSL", "endpoint " + hostOf(env.BucketEndpoint) + " uses http"})
+	}
+	if mailInPlaintext(env) {
+		out = append(out, InsecureTransport{ResourceMail, "MAIL_ENCRYPTION", "SMTP to " + env.MailHost + " without TLS"})
 	}
 	return out
 }
@@ -117,9 +121,12 @@ func hostOf(uri string) string {
 	return uri
 }
 
-// bucketOverHTTP reports an S3-compatible endpoint reached over plain http.
+// bucketOverHTTP reports an S3-compatible or OCI endpoint reached over plain
+// http. Without a scheme the S3 client follows BUCKET_S3_USE_SSL and the OCI
+// one uses https.
 func bucketOverHTTP(env *environment.Environment) bool {
-	if env.BucketProvider != "s3" && env.BucketProvider != "minio" {
+	oci := env.BucketProvider == "oci"
+	if !oci && env.BucketProvider != "s3" && env.BucketProvider != "minio" {
 		return false
 	}
 	ep := env.BucketEndpoint
@@ -129,7 +136,13 @@ func bucketOverHTTP(env *environment.Environment) bool {
 	if scheme, _, ok := strings.Cut(ep, "://"); ok {
 		return strings.EqualFold(scheme, "http")
 	}
-	return !env.BucketS3UseSSL
+	return !oci && !env.BucketS3UseSSL
+}
+
+// mailInPlaintext reports SMTP without TLS, which sends messages (password
+// resets included) in the clear.
+func mailInPlaintext(env *environment.Environment) bool {
+	return strings.EqualFold(strings.TrimSpace(env.MailEncryption), "none") && !IsLoopback(strings.TrimSpace(env.MailHost))
 }
 
 // IsLoopback reports whether addr (host, host:port or URL) is empty, localhost

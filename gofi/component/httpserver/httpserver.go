@@ -55,8 +55,8 @@ func (c *Component) Use(middleware ...httpx.Middleware) *Component {
 	return c
 }
 
-// UseAuth sets the middleware run on private routes; routes added before it
-// do not get it.
+// UseAuth sets the middleware run on private routes, in any order with
+// Handlers. Run fails when a private route has none.
 func (c *Component) UseAuth(auth httpx.Middleware) *Component {
 	c.apply(func(s httpx.HttpServer) { s.UseAuth(auth) })
 	return c

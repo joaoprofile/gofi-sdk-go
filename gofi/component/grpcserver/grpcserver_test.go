@@ -124,6 +124,9 @@ func TestConfigFromEnv(t *testing.T) {
 		{GRPCTLSCertFile: "c", GRPCTLSKeyFile: "k", GRPCTLSClientAuth: "bogus"},
 		{GRPCTLSCertFile: "c", GRPCTLSKeyFile: "k", GRPCTLSClientAuth: "require_and_verify"},
 		{GRPCTLSCertFile: "c", GRPCTLSKeyFile: "k", GRPCTLSClientCAFile: "ca", GRPCTLSClientAuth: "none"},
+		// Regression: these modes accepted certificates the CA did not sign.
+		{GRPCTLSCertFile: "c", GRPCTLSKeyFile: "k", GRPCTLSClientCAFile: "ca", GRPCTLSClientAuth: "request"},
+		{GRPCTLSCertFile: "c", GRPCTLSKeyFile: "k", GRPCTLSClientCAFile: "ca", GRPCTLSClientAuth: "require"},
 	} {
 		_, err := ConfigFromEnv(env)
 		assert.Error(t, err, "%+v", env)

@@ -44,6 +44,32 @@ func TestInsecureTransports(t *testing.T) {
 	}
 }
 
+// Regression: MAIL_ENCRYPTION=none went out in plaintext in prod unnoticed.
+func TestInsecureTransports_PlaintextMail(t *testing.T) {
+	for _, env := range []environment.Environment{
+		{MailEncryption: "none"}, // mail not configured
+		{MailHost: "smtp.example"},
+		{MailHost: "smtp.example", MailEncryption: "starttls"},
+		{MailHost: "localhost", MailEncryption: "none"},
+	} {
+		if got := InsecureTransports(&env); len(got) != 0 {
+			t.Errorf("%s/%s: %+v", env.MailHost, env.MailEncryption, got)
+		}
+	}
+	env := &environment.Environment{AppEnvironment: "prod", MailHost: "smtp.example", MailEncryption: " None "}
+	got := InsecureTransports(env)
+	if len(got) != 1 || got[0].Resource != ResourceMail || got[0].Setting != "MAIL_ENCRYPTION" {
+		t.Fatalf("got %+v", got)
+	}
+	if err := CheckTransport(env, got); !errors.Is(err, ErrInsecureTransport) {
+		t.Fatalf("want refusal in prod, got %v", err)
+	}
+	env.AllowInsecureTransport = "mail"
+	if err := CheckTransport(env, got); err != nil {
+		t.Fatalf("allowed resource refused: %v", err)
+	}
+}
+
 func TestInsecureCache(t *testing.T) {
 	for _, env := range []environment.Environment{
 		{CacheURI: "localhost:6379"},
@@ -67,7 +93,13 @@ func TestBucketOverHTTP(t *testing.T) {
 		env  environment.Environment
 		want bool
 	}{
-		{environment.Environment{BucketProvider: "oci", BucketEndpoint: "http://x"}, false},
+		// Regression: an OCI endpoint over http was not reported.
+		{environment.Environment{BucketProvider: "oci", BucketEndpoint: "http://x"}, true},
+		{environment.Environment{BucketProvider: "oci", BucketEndpoint: "http://localhost:8080"}, false},
+		{environment.Environment{BucketProvider: "oci", BucketEndpoint: "https://x"}, false},
+		{environment.Environment{BucketProvider: "oci", BucketEndpoint: "x.example.com"}, false}, // the SDK adds https
+		{environment.Environment{BucketProvider: "oci"}, false},
+		{environment.Environment{BucketProvider: "file", BucketEndpoint: "http://x"}, false},
 		{environment.Environment{BucketProvider: "s3"}, false},
 		{environment.Environment{BucketProvider: "minio", BucketEndpoint: "localhost:9000"}, false},
 		{environment.Environment{BucketProvider: "minio", BucketEndpoint: "http://minio:9000"}, true},

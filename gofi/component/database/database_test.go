@@ -100,3 +100,19 @@ func TestIdentity(t *testing.T) {
 	assert.Equal(t, "database", New().Name())
 	assert.Equal(t, gofi.StageDatabase, New().Stage())
 }
+
+// Without DATABASE_HOST the driver picks the server, from its own defaults or
+// variables (PGHOST), so nothing here can tell whether TLS is needed.
+func TestInsecureTransports_EmptyHost(t *testing.T) {
+	env := &environment.Environment{AppEnvironment: "prod", DatabaseSSLMode: "verify-full"}
+	found := New().InsecureTransports(env)
+	require.Len(t, found, 1)
+	assert.Equal(t, "DATABASE_HOST", found[0].Setting)
+	err := core.CheckTransport(env, found)
+	assert.ErrorIs(t, err, core.ErrInsecureTransport)
+	assert.ErrorContains(t, err, "DATABASE_HOST")
+
+	env.AppEnvironment = "dev"
+	assert.NoError(t, core.CheckTransport(env, New().InsecureTransports(env)))
+	assert.Empty(t, FromDB(nil).InsecureTransports(env), "injected pools are the caller's")
+}

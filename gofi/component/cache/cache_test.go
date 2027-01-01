@@ -108,3 +108,16 @@ func TestIdentity(t *testing.T) {
 	assert.Equal(t, "cache", New().Name())
 	assert.Equal(t, gofi.StageCache, New().Stage())
 }
+
+// CACHE_URI holds a host and port, but a URL with credentials ends up there
+// too: neither the address nor go-redis's own error may print them.
+func TestUnreachableErrorHidesTheCredentials(t *testing.T) {
+	for _, uri := range []string{"redis://user:s3cret@127.0.0.1:1", "user:s3cret@127.0.0.1:1", "s3cret@127.0.0.1:1", "redis://:s3cret%zz@127.0.0.1:1/0?x=1"} {
+		resetSharedRedis(t)
+		rt := gofi.NewRuntime(&environment.Environment{CacheURI: uri})
+		err := New().Start(t.Context(), rt)
+		require.Error(t, err, uri)
+		assert.NotContains(t, err.Error(), "s3cret")
+		assert.ErrorContains(t, err, "127.0.0.1:1")
+	}
+}

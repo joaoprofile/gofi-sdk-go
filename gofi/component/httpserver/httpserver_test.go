@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net/http"
 	"testing"
+	"time"
 
 	"github.com/joaoprofile/gofi-sdk-go/base/environment"
 	"github.com/joaoprofile/gofi-sdk-go/gofi"
@@ -128,4 +129,27 @@ func TestIdentity(t *testing.T) {
 	c := New(":9997")
 	assert.Equal(t, "http server", c.Name())
 	assert.Equal(t, gofi.StageServer, c.Stage())
+}
+
+// Regression: Handlers before UseAuth served the private routes without auth.
+func TestHandlersBeforeUseAuthStillGetsAuth(t *testing.T) {
+	var used []string
+	auth := func(h http.Handler) http.Handler { used = append(used, "auth"); return h }
+	c := New("127.0.0.1:0").Handlers(routes{}).UseAuth(auth)
+	require.NoError(t, c.Start(context.Background(), gofi.NewRuntime(&environment.Environment{})))
+	assert.Equal(t, []string{"auth"}, used)
+}
+
+func TestRunRefusesPrivateRoutesWithoutAuth(t *testing.T) {
+	c := New("127.0.0.1:0").Handlers(routes{})
+	require.NoError(t, c.Start(context.Background(), gofi.NewRuntime(&environment.Environment{})))
+	served := make(chan error, 1)
+	go func() { served <- c.Run() }()
+	select {
+	case err := <-served:
+		assert.ErrorContains(t, err, "GET /p")
+	case <-time.After(5 * time.Second):
+		_ = c.Stop(context.Background())
+		t.Fatal("served private routes without auth")
+	}
 }
