@@ -1,6 +1,6 @@
 module github.com/joaoprofile/gofi-sdk-go/base/cloud/oci
 
-go 1.26.6
+go 1.27.5
 
 require github.com/oracle/oci-go-sdk/v65 v65.112.0
 

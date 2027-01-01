@@ -13,7 +13,7 @@ import (
 func getMappedColsNoCache(model any) []any {
 	v := reflect.ValueOf(model)
 
-	if v.Kind() != reflect.Ptr {
+	if v.Kind() != reflect.Pointer {
 		tmp := reflect.New(v.Type())
 		tmp.Elem().Set(v)
 		v = tmp

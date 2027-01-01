@@ -9,11 +9,11 @@ import (
 	"strings"
 	"time"
 
-	"github.com/joaoprofile/gofi-sdk-go/base/validator"
+	"github.com/joaoprofile/gofi-sdk-go/base/internal/structcheck"
 )
 
 func ParseStructName(s any) (string, error) {
-	if err := validator.IsStruct(s); err != nil {
+	if err := structcheck.IsStruct(s); err != nil {
 		return "", err
 	}
 
@@ -23,7 +23,7 @@ func ParseStructName(s any) (string, error) {
 }
 
 func ParseStructColumns(s any) (string, error) {
-	if err := validator.IsStruct(s); err != nil {
+	if err := structcheck.IsStruct(s); err != nil {
 		return "", err
 	}
 
@@ -46,7 +46,7 @@ func ParseStructAnnotation(cfg any, annotation string) error {
 // ParseStructAnnotationFunc fills cfg from lookup(tag) and returns every
 // conversion error joined, so all invalid variables are reported at once.
 func ParseStructAnnotationFunc(cfg any, annotation string, lookup func(string) string) error {
-	if err := validator.IsStructP(cfg); err != nil {
+	if err := structcheck.IsStructP(cfg); err != nil {
 		return err
 	}
 	var errs []error
@@ -68,7 +68,7 @@ func ParseStructAnnotationFunc(cfg any, annotation string, lookup func(string) s
 			continue
 		}
 
-		isPtr := field.Kind() == reflect.Ptr
+		isPtr := field.Kind() == reflect.Pointer
 		if isPtr {
 			if field.IsNil() {
 				field.Set(reflect.New(field.Type().Elem()))

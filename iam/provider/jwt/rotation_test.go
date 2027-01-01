@@ -60,7 +60,7 @@ func TestRotation_KidHeaderIsSet(t *testing.T) {
 	if _, err := p.ParseToken(tok); err != nil {
 		t.Fatal(err)
 	}
-	header := strings.Split(tok, ".")[0]
+	header, _, _ := strings.Cut(tok, ".")
 	if !strings.Contains(decodeSegment(t, header), `"kid":"k2"`) {
 		t.Error("kid header missing")
 	}

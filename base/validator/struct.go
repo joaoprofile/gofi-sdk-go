@@ -1,20 +1,9 @@
 package validator
 
-import (
-	"fmt"
-	"reflect"
-)
+import "github.com/joaoprofile/gofi-sdk-go/base/internal/structcheck"
 
-func IsStruct(s any) error {
-	if reflect.TypeOf(s).Kind() != reflect.Struct {
-		return fmt.Errorf("expected a struct, got %T", s)
-	}
-	return nil
-}
+// IsStruct returns an error unless s is a struct.
+func IsStruct(s any) error { return structcheck.IsStruct(s) }
 
-func IsStructP(s any) error {
-	if reflect.TypeOf(s).Kind() != reflect.Ptr || reflect.TypeOf(s).Elem().Kind() != reflect.Struct {
-		return fmt.Errorf("expected a pointer to a struct, got %T", s)
-	}
-	return nil
-}
+// IsStructP returns an error unless s is a pointer to a struct.
+func IsStructP(s any) error { return structcheck.IsStructP(s) }

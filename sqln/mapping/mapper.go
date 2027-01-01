@@ -114,7 +114,7 @@ func isNestedScannableType(t reflect.Type) bool {
 // IsSimpleType returns true if the value is neither a struct nor a pointer.
 func IsSimpleType(value any) bool {
 	kind := reflect.TypeOf(value).Kind()
-	return kind != reflect.Struct && kind != reflect.Ptr
+	return kind != reflect.Struct && kind != reflect.Pointer
 }
 
 // GetContentList reads all rows and scans them into []T using `db` tags.
@@ -294,7 +294,7 @@ func tagName(tag string) string {
 func GetMappedCols(model any) []any {
 	v := reflect.ValueOf(model)
 
-	if v.Kind() != reflect.Ptr {
+	if v.Kind() != reflect.Pointer {
 		tmp := reflect.New(v.Type())
 		tmp.Elem().Set(v)
 		v = tmp

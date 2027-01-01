@@ -262,11 +262,11 @@ func loadImage(path string) ([]byte, error) {
 // much, so the transfer takes several chunks.
 func generatePNG() []byte {
 	const size = 256
-	noise := rand.New(rand.NewPCG(1, 2))
+	noise := rand.New(rand.NewPCG(1, 2)) // #nosec G404 -- image noise, not a secret
 	img := image.NewRGBA(image.Rect(0, 0, size, size))
 	for y := range size {
 		for x := range size {
-			img.Set(x, y, color.RGBA{R: uint8(x), G: uint8(y), B: uint8(noise.IntN(256)), A: 0xff})
+			img.Set(x, y, color.RGBA{R: uint8(x), G: uint8(y), B: uint8(noise.IntN(256)), A: 0xff}) // #nosec G115 -- x, y < 256
 		}
 	}
 	var buf bytes.Buffer

@@ -21,7 +21,7 @@ func ApplyTLS(env *environment.Environment) {
 	if t.TLSClientConfig != nil {
 		cfg = t.TLSClientConfig.Clone()
 	}
-	cfg.InsecureSkipVerify = true //nolint:gosec // explicit opt-in via TLS_INSECURE_SKIP_VERIFY
+	cfg.InsecureSkipVerify = true // #nosec G402 -- explicit opt-in via TLS_INSECURE_SKIP_VERIFY
 	t.TLSClientConfig = cfg
 	slog.Warn("TLS certificate verification is disabled for http.DefaultTransport (TLS_INSECURE_SKIP_VERIFY=true)")
 }

@@ -38,9 +38,11 @@ jobs:
           - msq/provider/sqs
           - netx
           - netx/awssign
+          - netx/grpcx
           - obs
           - sqln
           - sqln/rdsauth
+          - examples/grpc
           - examples/netx/api
           - examples/sqln/search
           - examples/sqln/fulltext
@@ -66,7 +68,7 @@ jobs:
 
       - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
         with:
-          go-version: "1.26.x"
+          go-version: "1.27.x"
           check-latest: true
           cache-dependency-path: "**/go.sum"
 
@@ -79,18 +81,22 @@ jobs:
       - name: vet
         run: go vet ./...
 
+      # Fails when a modernizer of the current Go release has something to rewrite.
+      - name: fix
+        run: go fix -diff ./...
+
       - name: test
         run: go test -race -count=1 ./...
 
       - name: govulncheck
-        run: go run golang.org/x/vuln/cmd/govulncheck@v1.8.0 ./...
+        run: go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 ./...
 
       - name: staticcheck
-        run: go run honnef.co/go/tools/cmd/staticcheck@v0.8.1 ./...
+        run: go run honnef.co/go/tools/cmd/staticcheck@v0.8.2 ./...
 
       # G104 (unchecked errors) is noise here; suppressions carry a "#nosec Gxxx -- reason".
       - name: gosec
-        run: go run github.com/securego/gosec/v2/cmd/gosec@v2.29.0 -quiet -exclude=G104 -severity=medium -confidence=medium ./...
+        run: go run github.com/securego/gosec/v2/cmd/gosec@v2.31.0 -quiet -exclude=G104 -severity=medium -confidence=medium ./...
 
   secrets:
     runs-on: ubuntu-latest
@@ -154,7 +160,7 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
         with:
-          go-version: "1.26.x"
+          go-version: "1.27.x"
           check-latest: true
           cache-dependency-path: "**/go.sum"
       - name: postgres

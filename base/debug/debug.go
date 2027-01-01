@@ -7,7 +7,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
-	"net/http/pprof"
+	"net/http/pprof" // #nosec G108 -- it also registers on http.DefaultServeMux, which no gofi server serves
 	"time"
 
 	"github.com/joaoprofile/gofi-sdk-go/base/redact"

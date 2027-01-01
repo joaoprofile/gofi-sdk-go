@@ -89,13 +89,11 @@ func (p *Provider) IssueAccessToken(claims types.Claims) (string, error) {
 	}
 
 	jc := iamClaims{
-		RegisteredClaims: gojwt.RegisteredClaims{
-			Subject:   claims.UserID,
-			Issuer:    p.cfg.Issuer,
-			Audience:  p.audience(),
-			IssuedAt:  gojwt.NewNumericDate(now),
-			ExpiresAt: gojwt.NewNumericDate(exp),
-		},
+		Subject:      claims.UserID,
+		Issuer:       p.cfg.Issuer,
+		Audience:     p.audience(),
+		IssuedAt:     gojwt.NewNumericDate(now),
+		ExpiresAt:    gojwt.NewNumericDate(exp),
 		TenantID:     claims.TenantID,
 		Module:       claims.Module,
 		Roles:        claims.Roles,

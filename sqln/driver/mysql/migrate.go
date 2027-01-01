@@ -38,7 +38,7 @@ func withParam(dsn, key, value string) string {
 	if !ok {
 		return dsn + "?" + key + "=" + value
 	}
-	for _, kv := range strings.Split(query, "&") {
+	for kv := range strings.SplitSeq(query, "&") {
 		if k, _, _ := strings.Cut(kv, "="); k == key {
 			return dsn
 		}

@@ -56,7 +56,7 @@ func (h *Handler) photo(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Length", strconv.FormatInt(info.Size, 10))
 	w.Header().Set("ETag", `"`+info.SHA256+`"`)
 	w.WriteHeader(http.StatusOK)
-	_, _ = w.Write(data)
+	_, _ = w.Write(data) // #nosec G705 -- SetPhoto accepts only image content types
 }
 
 func respondError(w http.ResponseWriter, r *http.Request, err error) {

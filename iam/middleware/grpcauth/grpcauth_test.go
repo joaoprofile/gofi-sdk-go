@@ -1,10 +1,11 @@
-package middleware
+package grpcauth
 
 import (
 	"context"
 	"testing"
 
 	"github.com/joaoprofile/gofi-sdk-go/iam/core"
+	"github.com/joaoprofile/gofi-sdk-go/iam/middleware"
 	"github.com/joaoprofile/gofi-sdk-go/iam/port"
 	"github.com/joaoprofile/gofi-sdk-go/iam/provider/memory"
 	"github.com/joaoprofile/gofi-sdk-go/iam/types"
@@ -15,6 +16,21 @@ import (
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 )
+
+// The stubs embed the port: calling a method a test does not expect panics.
+type stubAuthPort struct {
+	port.AuthPort
+	claims      *types.Claims
+	validateErr error
+}
+
+func (s *stubAuthPort) ValidateToken(context.Context, string) (*types.Claims, error) {
+	return s.claims, s.validateErr
+}
+
+type stubTenantPort struct{ port.TenantPort }
+
+type stubRBACPort struct{ port.RBACPort }
 
 func buildGRPCService(auth port.AuthPort) *core.IAMService {
 	return core.NewService(core.ServiceConfig{
@@ -41,7 +57,7 @@ func TestAuthInterceptor_Success(t *testing.T) {
 
 	var receivedClaims *types.Claims
 	_, err := interceptor(ctx, nil, &grpc.UnaryServerInfo{}, func(ctx context.Context, req any) (any, error) {
-		receivedClaims = ClaimsFromContext(ctx)
+		receivedClaims = middleware.ClaimsFromContext(ctx)
 		return "ok", nil
 	})
 
@@ -155,7 +171,7 @@ func TestAuthStreamInterceptor_Success(t *testing.T) {
 
 	var receivedClaims *types.Claims
 	err := interceptor(nil, stream, &grpc.StreamServerInfo{}, func(_ any, ss grpc.ServerStream) error {
-		receivedClaims = ClaimsFromContext(ss.Context())
+		receivedClaims = middleware.ClaimsFromContext(ss.Context())
 		return nil
 	})
 
@@ -193,7 +209,7 @@ func TestAuthStreamInterceptor_NoMetadata(t *testing.T) {
 }
 
 func TestWrappedStream_Context(t *testing.T) {
-	ctx := context.WithValue(context.Background(), contextKeyClaims, &types.Claims{UserID: "u1"})
+	ctx := middleware.ContextWithClaims(context.Background(), &types.Claims{UserID: "u1"})
 	ws := &wrappedStream{ctx: ctx}
 	assert.Equal(t, ctx, ws.Context())
 }

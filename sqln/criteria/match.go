@@ -105,10 +105,8 @@ func appendIndex(out []*fts.Index, idx *fts.Index) []*fts.Index {
 	if idx == nil {
 		return out
 	}
-	for _, have := range out {
-		if have == idx {
-			return out
-		}
+	if slices.Contains(out, idx) {
+		return out
 	}
 	return append(out, idx)
 }

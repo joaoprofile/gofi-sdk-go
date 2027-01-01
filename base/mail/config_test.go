@@ -33,8 +33,8 @@ func TestConfigValidate_NoUsernameDefaultsToNoAuth(t *testing.T) {
 
 func TestConfigValidate_Errors(t *testing.T) {
 	cases := []Config{
-		{From: Address{Email: "f@x.com"}}, // no host
-		{Host: "smtp.x.com"},              // no from
+		{From: Address{Email: "f@x.com"}},                                 // no host
+		{Host: "smtp.x.com"},                                              // no from
 		{Host: "h", From: Address{Email: "f@x.com"}, Encryption: "weird"}, // bad encryption
 		{Host: "h", From: Address{Email: "f@x.com"}, Auth: "weird"},       // bad auth
 	}

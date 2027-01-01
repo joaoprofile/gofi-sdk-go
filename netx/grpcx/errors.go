@@ -74,8 +74,7 @@ func Status(err error) error {
 	if err == nil {
 		return nil
 	}
-	var appErr errs.AppError
-	if errors.As(err, &appErr) {
+	if appErr, ok := errors.AsType[errs.AppError](err); ok {
 		if !appErr.Exists() {
 			return nil
 		}

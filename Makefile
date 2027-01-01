@@ -42,17 +42,20 @@ untag: check-version
 
 # Examples measured by size-check, as <dir>:<import prefixes it must not link>.
 GRPC_OTEL := google.golang.org/grpc,go.opentelemetry.io/otel/sdk
+VALIDATOR := github.com/go-playground/validator
 SIZE_CHECK := \
+	examples/iam/login:$(GRPC_OTEL) \
 	examples/sqln/filter-api:$(GRPC_OTEL) \
 	examples/sqln/search:$(GRPC_OTEL),github.com/go-chi/chi \
 	examples/sqln/fulltext:$(GRPC_OTEL),github.com/go-chi/chi,github.com/go-sql-driver/mysql \
-	examples/msq/kafka/producer:$(GRPC_OTEL),github.com/jackc/pgx,github.com/golang-migrate/migrate,github.com/redis/go-redis,github.com/go-chi/chi
+	examples/msq/kafka/producer:$(GRPC_OTEL),github.com/jackc/pgx,github.com/golang-migrate/migrate,github.com/redis/go-redis,github.com/go-chi/chi,$(VALIDATOR) \
+	examples/msq/rabbitmq/producer:$(GRPC_OTEL),$(VALIDATOR)
 
 size-check:
 	@out=$$(mktemp -d); status=0; \
 	for entry in $(SIZE_CHECK); do \
 		dir=$${entry%%:*}; bad=; \
-		(cd $$dir && go build -trimpath -ldflags='-s -w' -o $$out/bin .) || exit 1; \
+		(cd $$dir && go build -trimpath -tags grpcnotrace -ldflags='-s -w' -o $$out/bin .) || exit 1; \
 		deps=$$(cd $$dir && go list -deps .); \
 		for prefix in $$(echo $${entry#*:} | tr , ' '); do \
 			echo "$$deps" | grep -q "^$$prefix" && bad="$$bad $$prefix"; \

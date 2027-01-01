@@ -83,9 +83,9 @@ type fakeRunner struct {
 
 func newFakeRunner(name string, log *journal) *fakeRunner {
 	return &fakeRunner{
-		fakeComponent: fakeComponent{name: name, stage: StageServer, log: log},
-		stopped:       make(chan struct{}),
-		running:       make(chan struct{}),
+		name: name, stage: StageServer, log: log,
+		stopped: make(chan struct{}),
+		running: make(chan struct{}),
 	}
 }
 
@@ -207,8 +207,8 @@ func newInsecureInstance(appEnv, allow string, log *journal) *gofiInstance {
 		BucketProvider: "s3", BucketEndpoint: "http://minio:9000",
 	}
 	g.With(&checkingComponent{
-		fakeComponent: fakeComponent{name: "database", stage: StageDatabase, log: log},
-		found:         []InsecureTransport{{Resource: "database", Setting: "DATABASE_SSL_MODE", Detail: "sslmode disable"}},
+		name: "database", stage: StageDatabase, log: log,
+		found: []InsecureTransport{{Resource: "database", Setting: "DATABASE_SSL_MODE", Detail: "sslmode disable"}},
 	})
 	return g
 }

@@ -124,8 +124,7 @@ func requireJSON(contentType string) error {
 }
 
 func bodyError(err error) *RequestError {
-	var tooLarge *http.MaxBytesError
-	if errors.As(err, &tooLarge) {
+	if _, ok := errors.AsType[*http.MaxBytesError](err); ok {
 		return newRequestError(http.StatusRequestEntityTooLarge, ErrBodyTooLarge, ErrBodyTooLarge.Error(), err)
 	}
 	if errors.Is(err, io.EOF) {

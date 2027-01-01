@@ -100,10 +100,8 @@ func (p *ociProducer) SendMessage(ctx context.Context, msg *types.Message) error
 	}
 	content := string(body)
 	resp, err := p.client.PutMessages(ctx, queue.PutMessagesRequest{
-		QueueId: &msg.Topic,
-		PutMessagesDetails: queue.PutMessagesDetails{
-			Messages: []queue.PutMessagesDetailsEntry{{Content: &content}},
-		},
+		QueueId:  &msg.Topic,
+		Messages: []queue.PutMessagesDetailsEntry{{Content: &content}},
 	})
 	if err != nil {
 		return fmt.Errorf("oci producer: put failed: %w", err)
@@ -131,8 +129,8 @@ func (p *ociProducer) SendMessagesBatch(ctx context.Context, msgs []*types.Messa
 		}
 		qid := queueID
 		resp, err := p.client.PutMessages(ctx, queue.PutMessagesRequest{
-			QueueId:            &qid,
-			PutMessagesDetails: queue.PutMessagesDetails{Messages: entries},
+			QueueId:  &qid,
+			Messages: entries,
 		})
 		if err != nil {
 			return fmt.Errorf("oci producer batch: %w", err)
@@ -222,9 +220,9 @@ func (c *ociConsumer) keepAlive(ctx context.Context, m queue.GetMessage) func() 
 	}
 	return worker.KeepAlive(ctx, worker.RenewEvery(c.lease), func(rctx context.Context) {
 		if _, err := c.client.UpdateMessage(rctx, queue.UpdateMessageRequest{
-			QueueId:              &c.cfg.QueueID,
-			MessageReceipt:       m.Receipt,
-			UpdateMessageDetails: queue.UpdateMessageDetails{VisibilityInSeconds: new(c.visibility)},
+			QueueId:             &c.cfg.QueueID,
+			MessageReceipt:      m.Receipt,
+			VisibilityInSeconds: new(c.visibility),
 		}); err != nil {
 			logging.Warn("oci consumer: visibility renewal failed", slog.String("queue_id", c.cfg.QueueID), slog.Any("error", err))
 		}

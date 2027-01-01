@@ -3,6 +3,7 @@ package connection
 import (
 	"context"
 	"database/sql"
+	"slices"
 )
 
 // txContextKey is unexported to prevent key collisions with other packages.
@@ -39,9 +40,9 @@ func TxFor(ctx context.Context, db *sql.DB) (*sql.Tx, bool) {
 	if len(bindings) == 0 {
 		return TxFrom(ctx)
 	}
-	for i := len(bindings) - 1; i >= 0; i-- {
-		if bindings[i].db == db {
-			return bindings[i].tx, true
+	for _, binding := range slices.Backward(bindings) {
+		if binding.db == db {
+			return binding.tx, true
 		}
 	}
 	return nil, false

@@ -105,7 +105,7 @@ func (s *Store) Put(ctx context.Context, in bucket.PutInput) error {
 		}
 	}
 	tmp := n + ".tmp-" + fmt.Sprint(time.Now().UnixNano())
-	f, err := s.root.OpenFile(tmp, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o640)
+	f, err := s.root.OpenFile(tmp, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o640) // #nosec G302 -- group read is intended, no access for others
 	if err != nil {
 		return fmt.Errorf("file bucket: put %q: %w", in.Key, err)
 	}

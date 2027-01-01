@@ -715,7 +715,8 @@ Identity, authentication, and authorization service. Supports JWT, session, RBAC
 | `provider/google`    | Google OAuth                                                      |
 | `provider/microsoft` | Microsoft OAuth                                                   |
 | `provider/oidc`      | Generic OIDC provider                                             |
-| `middleware`         | Authentication middleware for HTTP and gRPC                       |
+| `middleware`         | Authentication, RBAC and tenant middleware for HTTP, cookies      |
+| `middleware/grpcauth`| gRPC auth interceptors; apart so HTTP-only services skip gRPC     |
 
 ```go
 import "github.com/joaoprofile/gofi-sdk-go/iam"
@@ -774,6 +775,22 @@ go get github.com/joaoprofile/gofi-sdk-go/sqln/rdsauth           # RDS IAM auth
 ```
 
 Each module is versioned with its own SemVer tag (`<module dir>/vX.Y.Z`, e.g. `gofi/v0.8.1`, `netx/awssign/v0.8.1`). The repository root is not a module: until v0.7.x the orchestrator was the root module (`github.com/joaoprofile/gofi-sdk-go`); from v0.8.1 it is `.../gofi`.
+
+### Smaller binaries
+
+The SDK keeps heavy dependencies out of services that do not use them: import only the packages you
+need (`iam/middleware/grpcauth` and `netx/grpcx` are the ones that link gRPC). Build releases with:
+
+```bash
+go build -trimpath -ldflags='-s -w' -tags grpcnotrace ./cmd/service
+```
+
+* `-s -w` drops the symbol table and DWARF (about 30%). Panics and pprof keep their function names.
+* `grpcnotrace` matters to any service that links gRPC, including through the OTLP exporters of `obs`.
+  Without it gRPC links `golang.org/x/net/trace` and `html/template`, whose reflection makes the linker
+  keep every exported method. The tag only removes the legacy `/debug/requests` pages, not OpenTelemetry.
+
+`make size-check` measures the examples and fails when one links a dependency it should not.
 
 ---
 
@@ -840,7 +857,7 @@ warning, unless `HTTP_REQUIRE_TLS=true` / `GRPC_REQUIRE_TLS=true`. See [SECURITY
 
 ### Prerequisites
 
-* Go 1.26.6+
+* Go 1.27.5+
 * Docker (for integration tests)
 
 ### Local workspace (go.work)

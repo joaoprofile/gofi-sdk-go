@@ -32,8 +32,7 @@ func AuthMiddleware(svc *core.IAMService) func(http.Handler) http.Handler {
 				return
 			}
 
-			ctx := context.WithValue(r.Context(), contextKeyClaims, claims)
-			next.ServeHTTP(w, r.WithContext(ctx))
+			next.ServeHTTP(w, r.WithContext(ContextWithClaims(r.Context(), claims)))
 		})
 	}
 }
@@ -79,6 +78,12 @@ func TenantMiddleware(svc *core.IAMService) func(http.Handler) http.Handler {
 			next.ServeHTTP(w, r)
 		})
 	}
+}
+
+// ContextWithClaims returns ctx carrying validated claims, for transports other
+// than HTTP (see grpcauth). Never pass claims that ValidateToken did not return.
+func ContextWithClaims(ctx context.Context, claims *types.Claims) context.Context {
+	return context.WithValue(ctx, contextKeyClaims, claims)
 }
 
 // ClaimsFromContext extracts the claims injected by AuthMiddleware.

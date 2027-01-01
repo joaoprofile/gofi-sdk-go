@@ -3,6 +3,7 @@ package gofi
 import (
 	"context"
 	"errors"
+	"slices"
 
 	"github.com/joaoprofile/gofi-sdk-go/base/environment"
 )
@@ -70,8 +71,8 @@ func (r *Runtime) Close(ctx context.Context) error {
 	closers := r.closers
 	r.closers = nil
 	var errs []error
-	for i := len(closers) - 1; i >= 0; i-- {
-		errs = append(errs, closers[i](ctx))
+	for _, closer := range slices.Backward(closers) {
+		errs = append(errs, closer(ctx))
 	}
 	return errors.Join(errs...)
 }

@@ -77,7 +77,7 @@ func (p *queryPrinter) print(op, query string, args []any, elapsed time.Duration
 	var b strings.Builder
 	header := fmt.Sprintf("sql · %s · %s", op, elapsed.Round(time.Microsecond))
 	b.WriteString(p.style(ansiDim, "┌─ ") + p.style(ansiBold, header) + "\n")
-	for _, line := range strings.Split(strings.TrimSpace(body), "\n") {
+	for line := range strings.SplitSeq(strings.TrimSpace(body), "\n") {
 		b.WriteString(bar + line + "\n")
 	}
 	if len(args) > 0 {

@@ -12,7 +12,8 @@ var errOrderNotFound = RegisterNotFound("order-not-found-test", "order %s not fo
 
 func TestAppError_IsMatchesByCode(t *testing.T) {
 	e := errOrderNotFound.New("42")
-	var err error = fmt.Errorf("service: %w", &e)
+	var ptr error = &e // callers may still wrap a pointer; go vet rejects a literal %w of &e
+	err := fmt.Errorf("service: %w", ptr)
 
 	if !errors.Is(err, &errOrderNotFound) {
 		t.Fatal("errors.Is must match a registered error by code")

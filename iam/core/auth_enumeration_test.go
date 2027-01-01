@@ -36,7 +36,7 @@ type dummyVerifierUser struct {
 func (u *dummyVerifierUser) DummyValidatePassword(_ context.Context, pw string) { u.called = pw }
 
 func TestAuthenticate_UnknownEmailSpendsPasswordCheckTime(t *testing.T) {
-	user := &dummyVerifierUser{stubUserPort: stubUserPort{findErr: errors.New("not found")}}
+	user := &dummyVerifierUser{findErr: errors.New("not found")}
 	auth := NewLocalAuth(LocalAuthConfig{User: user, Tenant: &stubTenantPort{}, Token: &stubTokenPort{}, Session: newMemSession()})
 	_, err := auth.Authenticate(context.Background(), port.AuthInput{Email: "x@y.com", Password: "pw"})
 

@@ -55,7 +55,7 @@ func throttledAuth(user port.UserPort, th port.LoginThrottler, log *eventLog) po
 // Attack: unlimited password guessing against one account.
 func TestAuthenticate_LockedOutBeforeLookupAndHashing(t *testing.T) {
 	th := &stubThrottler{allowErr: ErrTooManyAttempts}
-	user := &countingUser{stubUserPort: stubUserPort{user: &types.User{ID: "u1", Active: true}}}
+	user := &countingUser{user: &types.User{ID: "u1", Active: true}}
 	log := &eventLog{}
 
 	_, err := throttledAuth(user, th, log).Authenticate(context.Background(),
@@ -72,7 +72,7 @@ func TestAuthenticate_LockedOutBeforeLookupAndHashing(t *testing.T) {
 func TestAuthenticate_RecordsFailuresAndSuccess(t *testing.T) {
 	ctx := context.Background()
 	th := &stubThrottler{}
-	user := &countingUser{stubUserPort: stubUserPort{findErr: errors.New("not found")}}
+	user := &countingUser{findErr: errors.New("not found")}
 	auth := throttledAuth(user, th, &eventLog{})
 
 	_, err := auth.Authenticate(ctx, port.AuthInput{Email: "ghost@x.io", Password: "p"})
@@ -92,7 +92,7 @@ func TestAuthenticate_RecordsFailuresAndSuccess(t *testing.T) {
 // A throttler outage fails closed rather than allowing unlimited guessing.
 func TestAuthenticate_ThrottlerErrorFailsClosed(t *testing.T) {
 	boom := errors.New("redis down")
-	user := &countingUser{stubUserPort: stubUserPort{user: &types.User{ID: "u1", Active: true}}}
+	user := &countingUser{user: &types.User{ID: "u1", Active: true}}
 	_, err := throttledAuth(user, &stubThrottler{allowErr: boom}, &eventLog{}).
 		Authenticate(context.Background(), port.AuthInput{Email: "a@x.io", Password: "p"})
 	assert.ErrorIs(t, err, boom)

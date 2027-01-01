@@ -1,10 +1,14 @@
-package middleware
+// Package grpcauth holds the gRPC auth interceptors. They live apart from
+// iam/middleware so HTTP-only services never link gRPC. Handlers read the
+// claims with middleware.ClaimsFromContext, as in HTTP.
+package grpcauth
 
 import (
 	"context"
 	"strings"
 
 	"github.com/joaoprofile/gofi-sdk-go/iam/core"
+	"github.com/joaoprofile/gofi-sdk-go/iam/middleware"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/metadata"
@@ -48,7 +52,7 @@ func (o *grpcOptions) isPublic(fullMethod string) bool {
 	return false
 }
 
-// AuthInterceptor is the gRPC equivalent of AuthMiddleware for unary RPCs.
+// AuthInterceptor is the gRPC equivalent of middleware.AuthMiddleware for unary RPCs.
 // Validates the token from the "authorization: Bearer" metadata entry.
 // Injects the claims into the context for use in gRPC handlers.
 // Only health checks are public unless opts add more (see WithPublicReflection).
@@ -66,7 +70,7 @@ func AuthInterceptor(svc *core.IAMService, opts ...GRPCOption) grpc.UnaryServerI
 	}
 }
 
-// AuthStreamInterceptor is the gRPC equivalent of AuthMiddleware for streaming RPCs.
+// AuthStreamInterceptor is the gRPC equivalent of middleware.AuthMiddleware for streaming RPCs.
 func AuthStreamInterceptor(svc *core.IAMService, opts ...GRPCOption) grpc.StreamServerInterceptor {
 	o := newGRPCOptions(opts)
 	return func(srv any, ss grpc.ServerStream, info *grpc.StreamServerInfo, handler grpc.StreamHandler) error {
@@ -103,7 +107,7 @@ func authenticateGRPC(ctx context.Context, svc *core.IAMService) (context.Contex
 		return nil, status.Error(codes.Unauthenticated, "invalid token")
 	}
 
-	return context.WithValue(ctx, contextKeyClaims, claims), nil
+	return middleware.ContextWithClaims(ctx, claims), nil
 }
 
 // extractBearerFromValue extracts the token value from a "Bearer <token>" string.

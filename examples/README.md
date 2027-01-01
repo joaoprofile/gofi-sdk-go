@@ -22,7 +22,7 @@ docker compose up -d   # only when the project has a compose.yaml
 go run .
 ```
 
-Requirements: Go 1.26+ and Docker (for PostgreSQL, RabbitMQ, Kafka, LocalStack or the Grafana stack).
+Requirements: Go 1.27.5+ and Docker (for PostgreSQL, RabbitMQ, Kafka, LocalStack or the Grafana stack).
 
 - Configuration comes from the `.env` next to `main.go`, read automatically
   outside `prod`/`stage`. Variables already set in the shell win over the file.

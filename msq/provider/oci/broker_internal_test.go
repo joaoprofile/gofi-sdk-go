@@ -55,7 +55,7 @@ func (m *mockQueueClient) GetMessages(ctx context.Context, in queue.GetMessagesR
 		return m.getResp, m.getErr
 	}
 	n := min(*in.Limit, len(m.getResp.Messages))
-	resp := queue.GetMessagesResponse{GetMessages: queue.GetMessages{Messages: m.getResp.Messages[:n]}}
+	resp := queue.GetMessagesResponse{Messages: m.getResp.Messages[:n]}
 	m.getResp.Messages = m.getResp.Messages[n:]
 	if n == 0 {
 		m.mu.Unlock()
@@ -106,7 +106,7 @@ func putRespWithN(n int) queue.PutMessagesResponse {
 		msgs[i] = queue.PutMessage{Id: &id}
 	}
 	return queue.PutMessagesResponse{
-		PutMessages: queue.PutMessages{Messages: msgs},
+		Messages: msgs,
 	}
 }
 

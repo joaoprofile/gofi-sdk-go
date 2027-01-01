@@ -193,8 +193,7 @@ func TestConsumerReceivesMessage(t *testing.T) {
 		return types.Ack, nil
 	})
 
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 
 	go func() {
 		consumer.Consume(ctx, handler) //nolint:errcheck
@@ -230,8 +229,7 @@ func TestConsumerHandlesRawPayload(t *testing.T) {
 		return types.Ack, nil
 	})
 
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 
 	go func() { consumer.Consume(ctx, handler) }() //nolint:errcheck
 
@@ -261,8 +259,7 @@ func TestConsumerNackIsLogged(t *testing.T) {
 		return types.Nack, assert.AnError
 	})
 
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 
 	go func() { consumer.Consume(ctx, handler) }() //nolint:errcheck
 	time.Sleep(50 * time.Millisecond)
@@ -291,8 +288,7 @@ func TestConsumerIgnoreResult(t *testing.T) {
 		return types.Ignore, nil
 	})
 
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 
 	go func() { consumer.Consume(ctx, handler) }() //nolint:errcheck
 	time.Sleep(50 * time.Millisecond)
@@ -321,8 +317,7 @@ func TestConsumerPauseAndResume(t *testing.T) {
 		return types.Ack, nil
 	})
 
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 
 	go func() { consumer.Consume(ctx, handler) }() //nolint:errcheck
 	time.Sleep(50 * time.Millisecond)

@@ -143,14 +143,12 @@ func (s *Store) Put(ctx context.Context, in bucket.PutInput) error {
 		// PutObject needs Content-Length; unknown sizes stream as multipart
 		// parts without buffering the whole object.
 		_, err := s.uploads.UploadStream(ctx, transfer.UploadStreamRequest{
-			UploadRequest: transfer.UploadRequest{
-				NamespaceName:       &ns,
-				BucketName:          &s.bucket,
-				ObjectName:          &in.Key,
-				ContentType:         contentType,
-				ObjectStorageClient: &s.client,
-			},
-			StreamReader: in.Body,
+			NamespaceName:       &ns,
+			BucketName:          &s.bucket,
+			ObjectName:          &in.Key,
+			ContentType:         contentType,
+			ObjectStorageClient: &s.client,
+			StreamReader:        in.Body,
 		})
 		if err != nil {
 			return mapErr(fmt.Errorf("oci bucket: put %q: %w", in.Key, err))
@@ -292,12 +290,10 @@ func (s *Store) PresignGet(ctx context.Context, key string, ttl time.Duration) (
 	resp, err := s.client.CreatePreauthenticatedRequest(ctx, objectstorage.CreatePreauthenticatedRequestRequest{
 		NamespaceName: &ns,
 		BucketName:    &s.bucket,
-		CreatePreauthenticatedRequestDetails: objectstorage.CreatePreauthenticatedRequestDetails{
-			Name:        &name,
-			ObjectName:  &key,
-			AccessType:  objectstorage.CreatePreauthenticatedRequestDetailsAccessTypeObjectread,
-			TimeExpires: expires,
-		},
+		Name:          &name,
+		ObjectName:    &key,
+		AccessType:    objectstorage.CreatePreauthenticatedRequestDetailsAccessTypeObjectread,
+		TimeExpires:   expires,
 	})
 	if err != nil {
 		return "", mapErr(fmt.Errorf("oci bucket: presign %q: %w", key, err))

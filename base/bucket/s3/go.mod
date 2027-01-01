@@ -1,6 +1,6 @@
 module github.com/joaoprofile/gofi-sdk-go/base/bucket/s3
 
-go 1.26.6
+go 1.27.5
 
 require (
 	github.com/aws/aws-sdk-go-v2 v1.47.1

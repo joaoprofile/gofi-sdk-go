@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
+	"strings"
 	"sync"
 	"time"
 )
@@ -169,15 +170,15 @@ func (r *certReloader) GetCertificate(*tls.ClientHelloInfo) (*tls.Certificate, e
 // fileStamp identifies the current version of both files. Stat follows
 // symlinks, so atomic ..data swaps of mounted secrets are seen.
 func (r *certReloader) fileStamp() (string, error) {
-	var stamp string
+	var stamp strings.Builder
 	for _, f := range []string{r.certFile, r.keyFile} {
 		fi, err := os.Stat(f)
 		if err != nil {
 			return "", fmt.Errorf("netx: TLS file: %w", err)
 		}
-		stamp += fmt.Sprintf("%d:%d;", fi.ModTime().UnixNano(), fi.Size())
+		fmt.Fprintf(&stamp, "%d:%d;", fi.ModTime().UnixNano(), fi.Size())
 	}
-	return stamp, nil
+	return stamp.String(), nil
 }
 
 func (r *certReloader) load(stamp string) error {

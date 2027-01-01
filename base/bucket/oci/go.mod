@@ -1,6 +1,6 @@
 module github.com/joaoprofile/gofi-sdk-go/base/bucket/oci
 
-go 1.26.6
+go 1.27.5
 
 require (
 	github.com/joaoprofile/gofi-sdk-go/base v0.2.29
