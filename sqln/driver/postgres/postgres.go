@@ -2,6 +2,7 @@
 package postgres
 
 import (
+	"cmp"
 	"context"
 	"crypto/tls"
 	"database/sql"
@@ -28,7 +29,7 @@ func (Driver) Name() connection.DriverName {
 
 // DSN builds a key-value connection string with every value quoted, so no
 // value can add keys. sslmode is s.EffectiveSSLMode(): verify-full unless the
-// host is local. StatementTimeout becomes the statement_timeout runtime
+// host is local; an empty host is localhost. StatementTimeout becomes the statement_timeout runtime
 // parameter (not accepted by PgBouncer in transaction mode).
 func (Driver) DSN(s connection.Settings) string {
 	var b strings.Builder
@@ -40,9 +41,9 @@ func (Driver) DSN(s connection.Settings) string {
 		b.WriteByte('=')
 		b.WriteString(quote(v))
 	}
-	if s.Host != "" {
-		kv("host", s.Host)
-	}
+	// Always explicit: pgx would read a missing host from PGHOST, while an
+	// empty one counts as local and gets sslmode=disable.
+	kv("host", cmp.Or(s.Host, "localhost"))
 	if s.Port != 0 {
 		kv("port", strconv.Itoa(s.Port))
 	}

@@ -81,3 +81,15 @@ func TestBuildDSN_RejectsInvalidSettings(t *testing.T) {
 	require.NoError(t, err)
 	assert.Contains(t, dsn, "host='/tmp'")
 }
+
+// An empty host means this machine and gets sslmode=disable: PGHOST must not
+// turn it into a remote server reached in plaintext.
+func TestDSN_EmptyHostIgnoresPGHOST(t *testing.T) {
+	t.Setenv("PGHOST", "db.example.com")
+	cc, err := pgx.ParseConfig(Driver{}.DSN(connection.Settings{Name: "d"}))
+	require.NoError(t, err)
+	assert.Equal(t, "localhost", cc.Host)
+	for _, fb := range cc.Fallbacks {
+		assert.Equal(t, "localhost", fb.Host)
+	}
+}

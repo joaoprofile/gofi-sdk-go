@@ -162,6 +162,12 @@ func NewConnection(cfg Config, opts ...Option) (*Connection, error) {
 		}
 	}
 
+	closePools := func() {
+		_ = db.Close()
+		if readDB != nil {
+			_ = readDB.Close()
+		}
+	}
 	if opt.migrationConfig != nil {
 		// A dedicated pool: golang-migrate pins one connection until closed, and
 		// closing it also closes the *sql.DB it was given.
@@ -171,14 +177,11 @@ func NewConnection(cfg Config, opts ...Option) (*Connection, error) {
 		}
 		migrationDB, err := driver.Open(migrationCfg)
 		if err != nil {
-			_ = db.Close()
+			closePools()
 			return nil, fmt.Errorf("migration bootstrap failed: %w", err)
 		}
 		if err := migrate.RunAndClose(migrationDB, string(cfg.Driver), *opt.migrationConfig); err != nil {
-			_ = db.Close()
-			if readDB != nil {
-				_ = readDB.Close()
-			}
+			closePools()
 			return nil, fmt.Errorf("migration bootstrap failed: %w", err)
 		}
 	}

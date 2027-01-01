@@ -58,6 +58,8 @@ type Search struct {
 	term      string
 	mode      Mode
 	qualifier string
+	scope     string // the lexicon key of Scope, "" when unset
+	scopeErr  error
 }
 
 // Search returns a Websearch over the index for term, which may come from a
@@ -77,6 +79,15 @@ func (s Search) Mode(m Mode) Search {
 // when building a bare clause (criteria.BuildClause). Trusted input only.
 func (s Search) On(qualifier string) Search {
 	s.qualifier = qualifier
+	return s
+}
+
+// Scope sets the values of the Spec.Scope columns, in that order, that
+// Suggest reads the lexicon of: integers, strings, booleans or types that
+// store as one (uuid.UUID). It does not filter the search itself: keep the
+// equality on the scope columns in the query.
+func (s Search) Scope(values ...any) Search {
+	s.scope, s.scopeErr = scopeKey(values)
 	return s
 }
 

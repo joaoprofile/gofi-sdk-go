@@ -124,6 +124,14 @@ criteria.From("products", "p").Select("p.id").
     Where(criteria.Eq("p.tenant_id", tenantID), criteria.Match(s))
 ```
 
+With `Suggest` each scope has a lexicon of its own, so a word of one tenant
+is never suggested to another. `Suggest` needs the values of the scope
+columns and fails with `fts.ErrScopeRequired` without them:
+
+```go
+fixed, ok, err := sqln.SuggestSearch(ctx, s.Scope(tenantID))
+```
+
 The scope is part of the index comment: an index built without it is
 reported outdated and needs its migration. MySQL cannot: a `FULLTEXT` index
 holds only the searched columns, so rendering its migration fails

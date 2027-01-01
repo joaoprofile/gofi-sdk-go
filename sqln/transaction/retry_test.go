@@ -89,3 +89,17 @@ func TestNew_ReadOnlyOption(t *testing.T) {
 	tr := New(Options{Isolation: sql.LevelSerializable, ReadOnly: true}).(*transaction)
 	assert.True(t, tr.opts.ReadOnly)
 }
+
+// The shift overflows at high attempts: a negative delay panicked in the
+// jitter, and attempts past 63 retried without waiting.
+func TestRetryDelay_StaysWithinBoundsAtAnyAttempt(t *testing.T) {
+	for attempt := range 200 {
+		got := retryDelay(attempt)
+		assert.LessOrEqual(t, got, retryMaxDelay, "attempt %d", attempt)
+		want := retryMaxDelay
+		if attempt < 6 {
+			want = retryBaseDelay << attempt
+		}
+		assert.GreaterOrEqual(t, got, want/2, "attempt %d", attempt)
+	}
+}

@@ -34,6 +34,9 @@ var (
 	// ErrIndexMissing reports an index absent from the database: apply the
 	// migration rendered by Migration.
 	ErrIndexMissing = errors.New("fts: full-text index missing")
+	// ErrScopeRequired reports a Suggest on an index with Spec.Scope without a
+	// usable value for every scope column: set them with Search.Scope.
+	ErrScopeRequired = errors.New("fts: suggestions need the scope of the index")
 	// ErrIndexOutdated reports an index created from a different definition:
 	// the Index changed and its migration was not applied.
 	ErrIndexOutdated = errors.New("fts: full-text index outdated")

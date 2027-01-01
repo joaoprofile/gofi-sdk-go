@@ -4,6 +4,8 @@ import (
 	"context"
 	"crypto/tls"
 	"log/slog"
+	"net"
+	"strings"
 	"sync"
 	"sync/atomic"
 
@@ -88,6 +90,13 @@ func redisOptions(c Config) *redis.UniversalOptions {
 	// Without ContextTimeoutEnabled go-redis drops the caller's deadline on the
 	// wire and waits for its own ReadTimeout instead.
 	opts := &redis.UniversalOptions{Addrs: []string{c.URI}, Password: c.Password, ContextTimeoutEnabled: true}
+	if strings.Contains(c.URI, "://") || strings.Contains(c.URI, "@") && !strings.HasPrefix(c.URI, "/") {
+		// A URL never worked here, and it may carry credentials: go-redis puts
+		// the address in its errors and in its own log.
+		opts.Addrs = []string{""}
+		opts.DialerRetries = 1
+		opts.Dialer = func(context.Context, string, string) (net.Conn, error) { return nil, ErrInvalidURI }
+	}
 	if c.TLS {
 		opts.TLSConfig = &tls.Config{MinVersion: tls.VersionTLS12}
 	}

@@ -8,7 +8,10 @@ import (
 	"github.com/joaoprofile/gofi-sdk-go/sqln/driver"
 )
 
-var _ driver.FullTextDialect = PostgresDialect{}
+var (
+	_ driver.FullTextDialect      = PostgresDialect{}
+	_ driver.ScopedSuggestDialect = PostgresDialect{}
+)
 
 // textConfig is the text search configuration of idx: the language, or a
 // copy of it whose words pass through unaccent first.
@@ -374,11 +377,16 @@ func (PostgresDialect) TextIndexDDL(idx *driver.TextIndex, comment string) ([]dr
 	}
 	if idx.Suggest {
 		lex := idx.LexiconTable()
+		columns, key := "term text PRIMARY KEY, word text NOT NULL, ndoc integer NOT NULL", "term gin_trgm_ops"
+		if len(idx.Scope) > 0 { // one lexicon per scope: the words of a tenant are its own
+			columns = "scope text NOT NULL, term text NOT NULL, word text NOT NULL, ndoc integer NOT NULL, PRIMARY KEY (scope, term)"
+			key = "scope, " + key
+		}
 		steps = append(steps, driver.TextStep{
 			Up: []string{
 				"CREATE EXTENSION IF NOT EXISTS pg_trgm",
-				"CREATE TABLE " + lex + " (term text PRIMARY KEY, word text NOT NULL, ndoc integer NOT NULL)",
-				"CREATE INDEX " + idx.Name + "_lexg ON " + lex + " USING GIN (term gin_trgm_ops)",
+				"CREATE TABLE " + lex + " (" + columns + ")",
+				"CREATE INDEX " + idx.Name + "_lexg ON " + lex + " USING GIN (" + key + ")",
 			},
 			Down: []string{"DROP TABLE IF EXISTS " + lex},
 		})
@@ -415,10 +423,21 @@ func prefixConfigDDL(idx *driver.TextIndex) string {
 const prefixSample = "Camisetas Tênis"
 
 // TextCandidates uses pg_trgm's % operator, served by the GIN trigram index
-// (pg_trgm.similarity_threshold, 0.3 by default).
-func (PostgresDialect) TextCandidates(idx *driver.TextIndex, key string, bind func(any) string) string {
+// (pg_trgm.similarity_threshold, 0.3 by default). On a scoped index it finds
+// nothing: no entry has an empty scope.
+func (d PostgresDialect) TextCandidates(idx *driver.TextIndex, key string, bind func(any) string) string {
+	return d.ScopedTextCandidates(idx, "", key, bind)
+}
+
+// ScopedTextCandidates filters by scope inside the same index, which holds
+// both columns through btree_gin.
+func (PostgresDialect) ScopedTextCandidates(idx *driver.TextIndex, scope, key string, bind func(any) string) string {
+	var filter string
+	if len(idx.Scope) > 0 {
+		filter = "scope = " + bind(scope) + " AND "
+	}
 	p := bind(key)
-	return "SELECT word, term, ndoc FROM " + idx.LexiconTable() + " WHERE term % " + p +
+	return "SELECT word, term, ndoc FROM " + idx.LexiconTable() + " WHERE " + filter + "term % " + p +
 		" ORDER BY similarity(term, " + p + ") DESC, ndoc DESC LIMIT 50"
 }
 
@@ -433,7 +452,7 @@ JOIN pg_am am ON am.oid = ic.relam
 WHERE i.indrelid = to_regclass($1) AND ic.relname = $2 AND am.amname = 'gin' AND i.indisvalid`, []any{idx.Table, idx.Name}
 }
 
-// TextChecks requires the lexicon of Suggest, and that the prefix
+// TextChecks requires the lexicon of Suggest, scoped like the index, and that the prefix
 // configuration of PrefixLexemes reads words unstemmed: it is created only
 // when missing, so one made otherwise under its name would be kept. The
 // configurations and the extensions are dependencies of the index or
@@ -454,8 +473,13 @@ func (PostgresDialect) TextChecks(idx *driver.TextIndex) []driver.TextCheck {
 		})
 	}
 	if idx.Suggest {
+		query := "SELECT CASE WHEN to_regclass($1) IS NULL THEN 'missing' ELSE 'present' END"
+		if len(idx.Scope) > 0 {
+			query = "SELECT CASE WHEN to_regclass($1) IS NULL THEN 'missing' WHEN EXISTS (SELECT 1 FROM pg_attribute" +
+				" WHERE attrelid = to_regclass($1) AND attname = 'scope' AND NOT attisdropped) THEN 'present' ELSE 'not scoped' END"
+		}
 		checks = append(checks, driver.TextCheck{
-			Query: "SELECT CASE WHEN to_regclass($1) IS NULL THEN 'missing' ELSE 'present' END",
+			Query: query,
 			Args:  []any{idx.LexiconTable()},
 			Want:  "present",
 			What:  "lexicon " + idx.LexiconTable(),

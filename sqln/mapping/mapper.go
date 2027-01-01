@@ -170,7 +170,9 @@ func Each[T any](rows *sql.Rows) iter.Seq2[T, error] {
 }
 
 // GetUnique scans the first row into a *T with the same rules as GetContentList.
-// Returns (nil, nil) when there are no rows.
+// Returns (nil, nil) when there are no rows. It closes rows, which reads the
+// statement to its end: an error after the first row (a constraint checked at
+// the end of INSERT … RETURNING) is returned instead of the row.
 func GetUnique[T any](rows *sql.Rows) (*T, error) {
 	scan, err := newRowScanner[T](rows)
 	if err != nil {
@@ -181,6 +183,9 @@ func GetUnique[T any](rows *sql.Rows) (*T, error) {
 	}
 	value := new(T)
 	if err := scan(value); err != nil {
+		return nil, err
+	}
+	if err := rows.Close(); err != nil {
 		return nil, err
 	}
 	return value, nil

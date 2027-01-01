@@ -100,7 +100,7 @@ func (q *manager[T]) storeInCache(key string, data any) {
 }
 
 // cacheKey scopes a cached result to the database, cache scope, result type,
-// kind, query, arguments, page and the order ahead of it. ok is false when
+// kind, query, arguments, page, its keys and the order ahead of it. ok is false when
 // the result must not be cached: no cache, a primary read (FromPrimary), a
 // transaction in ctx (uncommitted or session-bound rows), or an argument
 // without a deterministic encoding.
@@ -128,7 +128,9 @@ func (q *manager[T]) cacheKey(instance *sql.DB, kind string) (key string, ok boo
 		for _, o := range q.order {
 			writeBytes(h, 'o', []byte(o))
 		}
-		writeBytes(h, 's', []byte(q.countQuery))
+		for _, s := range []string{q.countQuery, q.keyQuery, q.keyColumn} {
+			writeBytes(h, 's', []byte(s))
+		}
 		if !writeArgs(h, q.countArgs) {
 			return "", false
 		}

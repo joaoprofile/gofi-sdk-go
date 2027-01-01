@@ -158,3 +158,22 @@ func withMiniredisCache[T any](t *testing.T, name string) *cache.Cache[T] {
 	mr := miniredis.RunT(t)
 	return cache.NewCache[T](name, time.Minute).WithClient(redis.NewClient(&redis.Options{Addr: mr.Addr()}))
 }
+
+// A page cut on different keys holds different rows: the key query and its
+// column are part of the cached page's identity.
+func TestCacheKey_IncludesPageKeys(t *testing.T) {
+	db := setupGlobal(t, "ok")
+	key := func(column, keys string) string {
+		pr := pagination.NewPageRequest(0, 10, []Sort{NewSort("id", ASC)})
+		q := Find[scalarItem](context.Background(), "SELECT id, ref FROM t").WithPage(pr)
+		if keys != "" {
+			q = q.WithPageKeys(column, keys)
+		}
+		return mustKey(t, q, db, "page")
+	}
+	keyed := key("id", "SELECT id FROM t WHERE tenant_id = 1")
+	assert.NotEqual(t, keyed, key("id", "SELECT id FROM t WHERE tenant_id = 2"))
+	assert.NotEqual(t, keyed, key("ref", "SELECT id FROM t WHERE tenant_id = 1"))
+	assert.NotEqual(t, keyed, key("", ""))
+	assert.Equal(t, keyed, key("id", "SELECT id FROM t WHERE tenant_id = 1"))
+}

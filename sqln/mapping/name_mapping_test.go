@@ -1,7 +1,11 @@
 package mapping
 
 import (
+	"context"
+	"database/sql"
 	"database/sql/driver"
+	"errors"
+	"io"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -65,4 +69,53 @@ func TestGetUnique(t *testing.T) {
 		require.NoError(t, err)
 		assert.Nil(t, empty)
 	})
+}
+
+// closeErrRows fails on Close, as pgx does for a statement that fails after
+// its first row: a constraint checked at the end of INSERT … RETURNING.
+type closeErrRows struct {
+	driver.Rows
+	err error
+}
+
+func (r closeErrRows) Close() error { return r.err }
+
+func TestGetUnique_ReportsTheErrorOfClose(t *testing.T) {
+	late := errors.New("constraint violated")
+	db := sql.OpenDB(rowsConnector{closeErrRows{&fakeRowsOnce{}, late}})
+	t.Cleanup(func() { db.Close() })
+	rows, err := db.Query("INSERT INTO people RETURNING id")
+	require.NoError(t, err)
+	defer rows.Close()
+	v, err := GetUnique[int64](rows)
+	assert.ErrorIs(t, err, late)
+	assert.Nil(t, v, "the row was not stored")
+}
+
+// fakeRowsOnce holds the single row (1).
+type fakeRowsOnce struct{ done bool }
+
+func (*fakeRowsOnce) Columns() []string { return []string{"id"} }
+func (*fakeRowsOnce) Close() error      { return nil }
+func (r *fakeRowsOnce) Next(dest []driver.Value) error {
+	if r.done {
+		return io.EOF
+	}
+	r.done, dest[0] = true, int64(1)
+	return nil
+}
+
+// rowsConnector answers every query with rows.
+type rowsConnector struct{ rows driver.Rows }
+
+func (c rowsConnector) Connect(context.Context) (driver.Conn, error) { return rowsConn(c), nil }
+func (rowsConnector) Driver() driver.Driver                          { return nil }
+
+type rowsConn struct{ rows driver.Rows }
+
+func (rowsConn) Prepare(string) (driver.Stmt, error) { return nil, errors.ErrUnsupported }
+func (rowsConn) Close() error                        { return nil }
+func (rowsConn) Begin() (driver.Tx, error)           { return nil, errors.ErrUnsupported }
+func (c rowsConn) QueryContext(context.Context, string, []driver.NamedValue) (driver.Rows, error) {
+	return c.rows, nil
 }

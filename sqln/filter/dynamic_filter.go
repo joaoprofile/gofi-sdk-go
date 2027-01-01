@@ -135,7 +135,9 @@ type FilterParams struct {
 
 // Filters is the root container for a dynamic query filter request.
 type Filters struct {
-	Tenant  any
+	// Tenant is set by the service, from the authenticated user: a request
+	// body never fills it.
+	Tenant  any           `json:"-"`
 	Params  *FilterParams `json:"params"`
 	Filters []*Filter     `json:"filters"`
 }

@@ -107,6 +107,9 @@ type Spec struct {
 	// Suggest keeps a lexicon of the indexed words (table <Name>_lex, created
 	// by the migration and filled by RefreshLexicon), from which Suggest
 	// corrects misspelled searches. Name is then limited to 58 characters.
+	// With Scope each combination of its values has a lexicon of its own, and
+	// Suggest needs them (Search.Scope): a word of one tenant is never
+	// suggested to another.
 	Suggest bool
 	// Concurrently builds the index without blocking writes (PostgreSQL
 	// CREATE INDEX CONCURRENTLY, in a migration file of its own). It needs

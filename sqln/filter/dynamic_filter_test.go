@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	stdsqldriver "database/sql/driver"
+	"encoding/json"
 	"fmt"
 	"io"
 	"sync"
@@ -13,6 +14,7 @@ import (
 	"github.com/joaoprofile/gofi-sdk-go/sqln/connection"
 	sqln_driver "github.com/joaoprofile/gofi-sdk-go/sqln/driver"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 // Test Dialects
@@ -725,4 +727,15 @@ func TestBuild_InvalidFiltersAreRejected(t *testing.T) {
 			assert.ErrorIs(t, err, ErrInvalidFilter)
 		})
 	}
+}
+
+// Filters is decoded from request bodies: the tenant is the service's to set.
+func TestFilters_TenantIsNotReadFromJSON(t *testing.T) {
+	var f Filters
+	require.NoError(t, json.Unmarshal([]byte(`{"Tenant":"other","tenant":"other","filters":[]}`), &f))
+	assert.Nil(t, f.Tenant)
+	f.Tenant = "mine"
+	out, err := json.Marshal(f)
+	require.NoError(t, err)
+	assert.NotContains(t, string(out), "mine")
 }

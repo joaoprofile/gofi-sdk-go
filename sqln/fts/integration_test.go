@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	_ "github.com/go-sql-driver/mysql"
+	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -629,6 +630,74 @@ func TestIntegration_PostgresScope(t *testing.T) {
 
 	exec(down...)
 	assert.ErrorIs(t, fts.Check(ctx, db, d, idx), fts.ErrIndexMissing)
+}
+
+// Suggestions on a scoped index read the words of one tenant only, and a
+// lexicon created before it was scoped is refused.
+func TestIntegration_PostgresScopedSuggest(t *testing.T) {
+	dsn := os.Getenv("GOFI_IT_POSTGRES_DSN")
+	if dsn == "" {
+		t.Skip("GOFI_IT_POSTGRES_DSN not set")
+	}
+	ctx := context.Background()
+	conn, err := connection.NewConnection(connection.Config{Driver: connection.DriverPostgres, DSN: dsn})
+	require.NoError(t, err)
+	t.Cleanup(func() { conn.Close() })
+	db, d := conn.DB(), conn.Dialect()
+	exec := func(stmts ...string) {
+		t.Helper()
+		for _, s := range stmts {
+			_, err := db.ExecContext(ctx, s)
+			require.NoError(t, err, s)
+		}
+	}
+	drop := []string{"DROP TABLE IF EXISTS it_fts_suggest", "DROP TABLE IF EXISTS ftx_it_fts_suggest_lex"}
+	exec(drop...)
+	t.Cleanup(func() {
+		for _, s := range drop {
+			_, _ = db.ExecContext(ctx, s)
+		}
+	})
+	exec("CREATE TABLE it_fts_suggest (id bigint PRIMARY KEY, tenant_id uuid, region bigint NOT NULL, name text)",
+		`INSERT INTO it_fts_suggest (id, tenant_id, region, name) VALUES
+		(1, '6f9619ff-8b86-d011-b42d-00cf4fc964ff', 1, 'Projeto Andromeda'),
+		(2, '11111111-1111-1111-1111-111111111111', 1, 'Mouse sem fio'),
+		(3, NULL, 1, 'Andromedas')`)
+	idx, err := fts.NewIndex("it_fts_suggest", fts.Spec{
+		Name: "ftx_it_fts_suggest", Columns: []fts.Column{{Name: "name"}}, Language: fts.Portuguese,
+		Suggest: true, Scope: []string{"tenant_id", "region"},
+	})
+	require.NoError(t, err)
+	up, down, err := fts.Statements(d, idx)
+	require.NoError(t, err)
+	exec(up...)
+	require.NoError(t, fts.Check(ctx, db, d, idx))
+	n, err := fts.RefreshLexicon(ctx, db, d, idx)
+	require.NoError(t, err)
+	assert.Equal(t, 5, n)
+
+	suggest := func(tenant string) (string, bool) {
+		t.Helper()
+		got, changed, err := fts.Suggest(ctx, db, d, idx.Search("andromada").Scope(uuid.MustParse(tenant), 1))
+		require.NoError(t, err)
+		return got.Term(), changed
+	}
+	term, changed := suggest("6f9619ff-8b86-d011-b42d-00cf4fc964ff")
+	assert.True(t, changed)
+	assert.Equal(t, "andromeda", term)
+	_, changed = suggest("11111111-1111-1111-1111-111111111111")
+	assert.False(t, changed, "a word of another tenant")
+	_, _, err = fts.Suggest(ctx, db, d, idx.Search("andromada"))
+	assert.ErrorIs(t, err, fts.ErrScopeRequired)
+
+	// The lexicon as older versions created it.
+	exec("DROP TABLE ftx_it_fts_suggest_lex", "CREATE TABLE ftx_it_fts_suggest_lex (term text PRIMARY KEY, word text NOT NULL, ndoc integer NOT NULL)")
+	assert.ErrorIs(t, fts.Check(ctx, db, d, idx), fts.ErrIndexMissing)
+	_, _, err = fts.Suggest(ctx, db, d, idx.Search("andromada").Scope(uuid.MustParse("6f9619ff-8b86-d011-b42d-00cf4fc964ff"), 1))
+	assert.ErrorIs(t, err, fts.ErrIndexOutdated)
+	_, err = fts.RefreshLexicon(ctx, db, d, idx)
+	assert.ErrorIs(t, err, fts.ErrIndexOutdated)
+	exec(down...)
 }
 
 // Scope on an ExpressionIndex built CONCURRENTLY, through the migrations:

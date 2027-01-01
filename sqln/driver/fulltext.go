@@ -79,7 +79,8 @@ type TextIndex struct {
 }
 
 // LexiconTable is the table of the indexed words of idx (Suggest), next to
-// the indexed table: term (the folded word, key), word, ndoc (rows holding it).
+// the indexed table: term (the folded word, key), word, ndoc (rows holding it)
+// and, with Scope, scope: the key holds one lexicon per combination of values.
 func (idx *TextIndex) LexiconTable() string {
 	if i := strings.LastIndexByte(idx.Table, '.'); i >= 0 {
 		return idx.Table[:i+1] + idx.Name + "_lex"
@@ -185,4 +186,11 @@ type FullTextDialect interface {
 	// TextCandidates selects word, term and ndoc of up to 50 lexicon entries
 	// whose term resembles key, through the lexicon's similarity index.
 	TextCandidates(idx *TextIndex, key string, bind func(any) string) string
+}
+
+// ScopedSuggestDialect is implemented by dialects whose lexicon keeps the
+// words of each Scope apart.
+type ScopedSuggestDialect interface {
+	// ScopedTextCandidates is TextCandidates over the entries of scope only.
+	ScopedTextCandidates(idx *TextIndex, scope, key string, bind func(any) string) string
 }

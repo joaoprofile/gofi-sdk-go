@@ -80,8 +80,7 @@ func (t *transaction) executeWithRetry(ctx context.Context, db *sql.DB, fn func(
 		if _, nested := connection.TxFor(ctx, db); nested {
 			return err
 		}
-		delay := min(retryBaseDelay<<attempt, retryMaxDelay)
-		delay = delay/2 + rand.N(delay/2+1) // #nosec G404 -- backoff jitter, not a secret
+		delay := retryDelay(attempt)
 		logging.Warn("transaction conflict, retrying", slog.Int("attempt", attempt+1), slog.Duration("delay", delay), slog.Any("error", err))
 		timer := time.NewTimer(delay)
 		select {
@@ -91,6 +90,13 @@ func (t *transaction) executeWithRetry(ctx context.Context, db *sql.DB, fn func(
 		case <-timer.C:
 		}
 	}
+}
+
+// retryDelay is the jittered wait after the given attempt (0-based). The
+// shift is capped well past retryMaxDelay, where it would overflow.
+func retryDelay(attempt int) time.Duration {
+	delay := min(retryBaseDelay<<min(attempt, 16), retryMaxDelay)
+	return delay/2 + rand.N(delay/2+1) // #nosec G404 -- backoff jitter, not a secret
 }
 
 func (t *transaction) executeTransaction(ctx context.Context, db *sql.DB, fn func(ctx context.Context) error) error {

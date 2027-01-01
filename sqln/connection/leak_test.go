@@ -1,10 +1,13 @@
 package connection
 
 import (
+	"database/sql"
+	"errors"
 	"runtime"
 	"testing"
 	"time"
 
+	"github.com/joaoprofile/gofi-sdk-go/sqln/migrate"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -30,4 +33,28 @@ func TestConnection_CloseStopsPoolMonitor(t *testing.T) {
 	}
 	assert.Eventually(t, func() bool { return runtime.NumGoroutine() <= base+5 },
 		2*time.Second, 20*time.Millisecond, "pool monitor goroutines leaked")
+}
+
+// failMigrationDriver cannot open the migration pool.
+type failMigrationDriver struct{ fakeConnDriver }
+
+func (failMigrationDriver) Name() DriverName { return "fail-migration" }
+func (failMigrationDriver) MigrationConfig(cfg Config) Config {
+	cfg.DSN = "migration"
+	return cfg
+}
+func (d failMigrationDriver) Open(cfg Config) (*sql.DB, error) {
+	if cfg.DSN == "migration" {
+		return nil, errors.New("bad migration dsn")
+	}
+	return d.fakeConnDriver.Open(cfg)
+}
+
+func TestNewConnection_MigrationOpenFailureClosesPrimaryAndReplica(t *testing.T) {
+	registerFakeDriverOnce()
+	RegisterDriver(failMigrationDriver{})
+	before := connCloses.Load()
+	_, err := NewConnection(Config{Driver: "fail-migration", DSN: "ok", ReadDSN: "ok"}, WithMigrations(migrate.Config{}))
+	require.ErrorContains(t, err, "bad migration dsn")
+	assert.Equal(t, before+2, connCloses.Load(), "both pools must be closed on failure")
 }
