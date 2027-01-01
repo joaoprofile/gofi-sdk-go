@@ -143,3 +143,23 @@ func TestResolve_InvalidJSONDoesNotLeakSecret(t *testing.T) {
 		t.Errorf("error should name the reference: %v", err)
 	}
 }
+
+// Regression: numbers went through float64, which changed long ones.
+func TestResolve_NumericSecretKeepsEveryDigit(t *testing.T) {
+	t.Setenv("GOFI_TEST_SECRET", `{"pin":12345678901234567,"big":1234567890123456789012,"nested":{"id":12345678901234567},"on":true,"none":null}`)
+	for key, want := range map[string]string{
+		"pin":    "12345678901234567",
+		"big":    "1234567890123456789012",
+		"nested": `{"id":12345678901234567}`,
+		"on":     "true",
+		"none":   "null",
+	} {
+		if got, err := Resolve(context.Background(), "secret://env/GOFI_TEST_SECRET#"+key); got != want || err != nil {
+			t.Errorf("%s=%q,%v, want %q", key, got, err, want)
+		}
+	}
+	t.Setenv("GOFI_TEST_SECRET", `{"pin":1} trailing`)
+	if _, err := Resolve(context.Background(), "secret://env/GOFI_TEST_SECRET#pin"); !errors.Is(err, ErrInvalidRef) {
+		t.Errorf("trailing data: %v, want ErrInvalidRef", err)
+	}
+}

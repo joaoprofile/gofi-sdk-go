@@ -8,6 +8,9 @@
 // Folders are directories: a "path/" marker key creates one, an empty
 // directory lists as its "path/" marker, and a non-empty one is implied by
 // the keys below it.
+//
+// Names ending in ".tmp-" and a timestamp of 16 digits or more are reserved
+// for the temporary files of Put: they are refused as keys and not listed.
 package file
 
 import (
@@ -99,12 +102,15 @@ func (s *Store) Put(ctx context.Context, in bucket.PutInput) error {
 		}
 		return s.CreateFolder(ctx, in.Key)
 	}
+	if isTemp(filepath.Base(n)) {
+		return fmt.Errorf("%w: key %q is reserved for temporary files", bucket.ErrInvalidConfig, in.Key)
+	}
 	if dir := filepath.Dir(n); dir != "." {
 		if err := s.root.MkdirAll(dir, 0o750); err != nil {
 			return fmt.Errorf("file bucket: put %q: %w", in.Key, err)
 		}
 	}
-	tmp := n + ".tmp-" + fmt.Sprint(time.Now().UnixNano())
+	tmp := n + tempMark + fmt.Sprint(time.Now().UnixNano())
 	f, err := s.root.OpenFile(tmp, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o640) // #nosec G302 -- group read is intended, no access for others
 	if err != nil {
 		return fmt.Errorf("file bucket: put %q: %w", in.Key, err)
@@ -121,6 +127,19 @@ func (s *Store) Put(ctx context.Context, in bucket.PutInput) error {
 		return fmt.Errorf("file bucket: put %q: %w", in.Key, err)
 	}
 	return nil
+}
+
+const tempMark = ".tmp-"
+
+// isTemp reports whether base is the name of a temporary file of Put: any
+// looser match would hide real objects from List and DeletePrefix.
+func isTemp(base string) bool {
+	i := strings.LastIndex(base, tempMark)
+	if i < 0 {
+		return false
+	}
+	stamp := base[i+len(tempMark):]
+	return len(stamp) >= 16 && strings.Trim(stamp, "0123456789") == ""
 }
 
 func (s *Store) Get(_ context.Context, key string) (bucket.Object, io.ReadCloser, error) {
@@ -176,7 +195,7 @@ func (s *Store) All(_ context.Context, prefix string) iter.Seq2[bucket.Object, e
 			if err != nil {
 				return err
 			}
-			if strings.Contains(path.Base(p), ".tmp-") {
+			if !d.IsDir() && isTemp(path.Base(p)) {
 				return nil
 			}
 			key := p

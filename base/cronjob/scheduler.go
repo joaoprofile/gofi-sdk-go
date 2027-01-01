@@ -219,6 +219,7 @@ func (s *scheduler) fire(ctx context.Context, slot time.Time, slotTTL time.Durat
 		s.run(ctx)
 		return
 	}
+	acquired := time.Now()
 	token, ok := s.acquire(ctx, leaseKey(s.cfg.Name), s.lockTTL)
 	if !ok {
 		return
@@ -230,7 +231,7 @@ func (s *scheduler) fire(ctx context.Context, slot time.Time, slotTTL time.Durat
 
 	runCtx, cancel := context.WithCancel(context.WithValue(ctx, fencingKey{}, token))
 	defer cancel()
-	renewing := s.keepAlive(runCtx, cancel, token)
+	renewing := s.keepAlive(runCtx, cancel, token, acquired)
 	s.run(runCtx)
 	cancel()
 	<-renewing

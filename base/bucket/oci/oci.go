@@ -248,7 +248,8 @@ func (s *Store) List(ctx context.Context, prefix string) ([]bucket.Object, error
 }
 
 // Delete removes an object. It is idempotent: a missing key is treated as a
-// successful delete, matching the abstraction's contract.
+// successful delete, matching the abstraction's contract. A missing bucket,
+// which is also what OCI answers without permission on it, is an error.
 func (s *Store) Delete(ctx context.Context, key string) error {
 	ns, err := s.resolveNamespace(ctx)
 	if err != nil {
@@ -260,11 +261,10 @@ func (s *Store) Delete(ctx context.Context, key string) error {
 		BucketName:    &s.bucket,
 		ObjectName:    &key,
 	}); err != nil {
-		mapped := mapErr(fmt.Errorf("oci bucket: delete %q: %w", key, err))
-		if errors.Is(mapped, bucket.ErrNotFound) {
+		if serviceCode(err) == "ObjectNotFound" {
 			return nil
 		}
-		return mapped
+		return mapErr(fmt.Errorf("oci bucket: delete %q: %w", key, err))
 	}
 	return nil
 }
@@ -323,9 +323,21 @@ func (s *Store) resolveNamespace(ctx context.Context) (string, error) {
 	return s.namespace, nil
 }
 
-// mapErr translates OCI 404 service errors into bucket.ErrNotFound while
-// preserving the original message via wrapping.
+// serviceCode is the code of the OCI service error in err, or "".
+func serviceCode(err error) string {
+	var svc common.ServiceError // not an error type, so errors.AsType does not apply
+	if errors.As(err, &svc) {
+		return svc.GetCode()
+	}
+	return ""
+}
+
+// mapErr translates OCI 404 service errors into bucket.ErrBucketNotFound or
+// bucket.ErrNotFound while preserving the original message via wrapping.
 func mapErr(err error) error {
+	if serviceCode(err) == "BucketNotFound" {
+		return fmt.Errorf("%w: %w", bucket.ErrBucketNotFound, err)
+	}
 	var svc common.ServiceError // not an error type, so errors.AsType does not apply
 	if errors.As(err, &svc) && svc.GetHTTPStatusCode() == http.StatusNotFound {
 		return fmt.Errorf("%w: %w", bucket.ErrNotFound, err)

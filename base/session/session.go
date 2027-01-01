@@ -36,10 +36,14 @@ func New(driver Driver, cfg *Config) *Session {
 		if lockTTL <= 0 {
 			lockTTL = defaultLockTTL
 		}
+		ttl := cfg.TTL
+		if ttl <= 0 {
+			ttl = defaultSessionTTL // zero would store entries that never leave the backend
+		}
 		instance = &Session{
 			driver:  driver,
 			Prefix:  cfg.Prefix,
-			TTL:     cfg.TTL,
+			TTL:     ttl,
 			lockTTL: lockTTL,
 		}
 	})
@@ -141,9 +145,14 @@ func (s *Session) Force(ctx context.Context, key string, data SessionData) (*Ent
 	return result, nil
 }
 
-// Get retrieves an entry by key without creating one (no lock needed).
+// Get retrieves an entry by key without creating one (no lock needed). It
+// returns nil when there is none or it expired, even if the driver still has it.
 func (s *Session) Get(ctx context.Context, key string) (*Entry, error) {
-	return s.driver.Get(ctx, key)
+	entry, err := s.driver.Get(ctx, key)
+	if err != nil || entry == nil || entry.IsExpired() {
+		return nil, err
+	}
+	return entry, nil
 }
 
 // Delete removes an entry by key.

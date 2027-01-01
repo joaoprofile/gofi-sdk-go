@@ -26,6 +26,9 @@ func GenerateSessionID() string {
 	)
 }
 
+// NewKey builds a short key from prefix and parts. Parts are joined with "|"
+// before hashing, so NewKey(p, "a|b") equals NewKey(p, "a", "b"): do not pass
+// user input that may contain "|".
 func NewKey(prefix string, parts ...any) string {
 	var b strings.Builder
 	b.WriteString(prefix)

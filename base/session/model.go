@@ -68,6 +68,7 @@ func (e *Entry) Set(key string, value any) *Entry {
 
 // Config holds the session manager configuration.
 type Config struct {
+	// TTL is how long an entry lives. Default: 10 min.
 	TTL    time.Duration
 	Prefix string
 	// LockTTL bounds how long a lock is held if its owner never releases it;

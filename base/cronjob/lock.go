@@ -74,26 +74,36 @@ func (s *scheduler) release(ctx context.Context, token int64) {
 
 // keepAlive renews the lease every third of its ttl until ctx ends. When the
 // lease is lost, or cannot be renewed for two thirds of its ttl, it calls
-// lost so the job stops before another replica can take over.
-func (s *scheduler) keepAlive(ctx context.Context, lost context.CancelFunc, token int64) <-chan struct{} {
+// lost so the job stops before another replica can take over. A timer does the
+// same at five sixths of the ttl, so a Renew that blocks cannot hold that
+// back. The ttl counts from renewed, taken before the lease was acquired: the
+// backend starts its clock later than that, never earlier.
+func (s *scheduler) keepAlive(ctx context.Context, lost context.CancelFunc, token int64, renewed time.Time) <-chan struct{} {
 	done := make(chan struct{})
+	deadline := s.lockTTL * 5 / 6
+	watchdog := time.AfterFunc(deadline-time.Since(renewed), func() {
+		slog.Error("cronjob: lease not renewed in time, cancelling run", slog.String("job", s.cfg.Name))
+		lost()
+	})
 	go func() {
 		defer close(done)
+		defer watchdog.Stop()
 		ticker := time.NewTicker(s.lockTTL / 3)
 		defer ticker.Stop()
-		renewed := time.Now()
 		for {
 			select {
 			case <-ctx.Done():
 				return
 			case <-ticker.C:
 			}
-			ok, err := s.cfg.Locker.Renew(ctx, leaseKey(s.cfg.Name), token, s.lockTTL)
+			start := time.Now()
+			ok, err := s.renew(ctx, token)
 			switch {
 			case ctx.Err() != nil:
 				return
 			case err == nil && ok:
-				renewed = time.Now()
+				renewed = start
+				watchdog.Reset(deadline - time.Since(renewed))
 				continue
 			case err != nil && time.Since(renewed) < s.lockTTL*2/3:
 				continue // transient: retry on the next tick
@@ -104,6 +114,13 @@ func (s *scheduler) keepAlive(ctx context.Context, lost context.CancelFunc, toke
 		}
 	}()
 	return done
+}
+
+// renew extends the lease, giving up early enough for a second attempt.
+func (s *scheduler) renew(ctx context.Context, token int64) (bool, error) {
+	ctx, cancel := context.WithTimeout(ctx, s.lockTTL/6)
+	defer cancel()
+	return s.cfg.Locker.Renew(ctx, leaseKey(s.cfg.Name), token, s.lockTTL)
 }
 
 // RedisLocker implements Locker on Redis. Tokens come from a per-job counter

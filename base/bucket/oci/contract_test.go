@@ -2,6 +2,7 @@ package oci
 
 import (
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -12,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/joaoprofile/gofi-sdk-go/base/bucket"
 	"github.com/joaoprofile/gofi-sdk-go/base/bucket/buckettest"
 )
 
@@ -147,4 +149,32 @@ func TestContract(t *testing.T) {
 		t.Fatal(err)
 	}
 	buckettest.Run(t, s)
+}
+
+// Regression: OCI answers 404 BucketNotFound when the principal lacks
+// permission, and Delete took every 404 as an object already gone.
+func TestDelete_UnauthorizedBucketIsAnError(t *testing.T) {
+	code := "BucketNotFound"
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		writeJSON(w, http.StatusNotFound, map[string]string{"code": code, "message": "does not exist or you are not authorized"})
+	}))
+	t.Cleanup(srv.Close)
+	cfg := validConfig()
+	cfg.Bucket, cfg.Namespace, cfg.Endpoint = "bkt", "ns", srv.URL
+	s, err := New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = s.Delete(t.Context(), "k")
+	if !errors.Is(err, bucket.ErrBucketNotFound) || !errors.Is(err, bucket.ErrNotFound) {
+		t.Errorf("Delete=%v, want ErrBucketNotFound", err)
+	}
+	code = "NamespaceNotFound"
+	if err := s.Delete(t.Context(), "k"); err == nil {
+		t.Error("only a missing object may be a successful delete")
+	}
+	code = "ObjectNotFound"
+	if err := s.Delete(t.Context(), "k"); err != nil {
+		t.Errorf("deleting a missing object must be a no-op: %v", err)
+	}
 }

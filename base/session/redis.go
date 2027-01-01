@@ -20,8 +20,12 @@ type RedisDriver struct {
 
 // NewRedisDriver returns a Driver backed by the given Redis client.
 // ttl is used as the fallback when an Entry has already expired at save time
-// or when acquiring a lock with ttl=0.
+// or when acquiring a lock with ttl=0. Default: 10 min, so no key is ever
+// stored without expiry.
 func NewRedisDriver(client redis.UniversalClient, ttl time.Duration) Driver {
+	if ttl <= 0 {
+		ttl = defaultSessionTTL
+	}
 	return &RedisDriver{client: client, ttl: ttl}
 }
 

@@ -119,7 +119,9 @@ func (r *Resolver) Resolve(ctx context.Context, s string) (string, error) {
 		return raw, nil
 	}
 	var fields map[string]any
-	if err := json.Unmarshal([]byte(raw), &fields); err != nil {
+	dec := json.NewDecoder(strings.NewReader(raw))
+	dec.UseNumber() // a float64 would change long numbers
+	if !json.Valid([]byte(raw)) || dec.Decode(&fields) != nil {
 		// The decoder error may quote part of the secret, so it is dropped.
 		return "", fmt.Errorf("%w: %s/%s is not a JSON object", ErrInvalidRef, ref.Provider, ref.Name)
 	}

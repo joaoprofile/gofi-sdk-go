@@ -306,3 +306,46 @@ func TestFenceKey_WithoutHashTag(t *testing.T) {
 		t.Errorf("fenceKey=%q", got)
 	}
 }
+
+// stuckLocker never answers Renew, like Redis behind a network partition.
+type stuckLocker struct {
+	*memLocker
+	obeyCtx bool
+	release chan struct{}
+}
+
+func (l stuckLocker) Renew(ctx context.Context, _ string, _ int64, _ time.Duration) (bool, error) {
+	if !l.obeyCtx {
+		<-l.release
+		return false, errors.New("too late")
+	}
+	<-ctx.Done()
+	return false, ctx.Err()
+}
+
+// Regression: a Renew that blocked kept the run going long after its lease
+// expired, overlapping the replica that took over.
+func TestLocker_StuckRenewCancelsRunBeforeLeaseExpires(t *testing.T) {
+	for _, obeyCtx := range []bool{true, false} {
+		synctest.Test(t, func(t *testing.T) {
+			const ttl = 30 * time.Second
+			lock := stuckLocker{memLocker: newMemLocker(), obeyCtx: obeyCtx, release: make(chan struct{})}
+			ran := make(chan time.Duration, 1)
+			h := ScheduleJobCtx(context.Background(), ScheduleConfig{Mode: Fixed, Hour: 3, LocationName: "UTC", Name: "stuck", Locker: lock, LockTTL: ttl},
+				func(ctx context.Context) error {
+					start := time.Now()
+					select {
+					case <-ctx.Done():
+					case <-time.After(10 * time.Minute):
+					}
+					ran <- time.Since(start)
+					return ctx.Err()
+				})
+			defer h.Stop(context.Background())
+			defer close(lock.release)
+			if got := <-ran; got >= ttl {
+				t.Errorf("obeyCtx=%v: run cancelled after %s, want before the %s lease ends", obeyCtx, got, ttl)
+			}
+		})
+	}
+}

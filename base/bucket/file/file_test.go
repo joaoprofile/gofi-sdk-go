@@ -135,3 +135,36 @@ func TestManagerRejectsTraversal(t *testing.T) {
 		}
 	}
 }
+
+// Regression: any name containing ".tmp-" was stored but never listed, so
+// DeletePrefix silently left it behind.
+func TestTempNamesDoNotHideObjects(t *testing.T) {
+	s, dir := newStore(t)
+	ctx := context.Background()
+	if err := s.Put(ctx, bucket.PutInput{Key: "u/report.tmp-1.pdf", Body: strings.NewReader("pii")}); err != nil {
+		t.Fatal(err)
+	}
+	// Written by an older version, which accepted these names too.
+	if err := os.WriteFile(filepath.Join(dir, "u", "old.tmp-2024"), []byte("pii"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// Left by a Put that crashed: not an object.
+	if err := os.WriteFile(filepath.Join(dir, "u", "a.pdf.tmp-1700000000000000000"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	objs, err := s.List(ctx, "u/")
+	if err != nil || len(objs) != 2 {
+		t.Fatalf("list=%+v,%v, want the two objects and not the temporary file", objs, err)
+	}
+	if n, err := bucket.DeletePrefix(ctx, s, "u/"); n != 2 || err != nil {
+		t.Fatalf("DeletePrefix=%d,%v, want 2", n, err)
+	}
+	if _, err := s.Stat(ctx, "u/report.tmp-1.pdf"); !errors.Is(err, bucket.ErrNotFound) {
+		t.Errorf("object survived DeletePrefix: %v", err)
+	}
+	// The temporary names themselves are reserved.
+	err = s.Put(ctx, bucket.PutInput{Key: "u/a.pdf.tmp-1700000000000000000", Body: strings.NewReader("x")})
+	if !errors.Is(err, bucket.ErrInvalidConfig) {
+		t.Errorf("reserved name: %v, want ErrInvalidConfig", err)
+	}
+}

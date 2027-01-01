@@ -311,3 +311,32 @@ func TestRedisSession_UnlockRequiresOwnerToken(t *testing.T) {
 func TestDefaultSessionConfig_LockTTL(t *testing.T) {
 	assert.Equal(t, 10*time.Second, session.DefaultSessionConfig().LockTTL)
 }
+
+// A Config without TTL stored entries that never left Redis, and Get kept
+// returning them although they were born expired.
+func TestSession_ZeroTTLUsesTheDefault(t *testing.T) {
+	session.ResetSingleton()
+	t.Cleanup(session.ResetSingleton)
+	mr := miniredis.RunT(t)
+	client := redis.NewClient(&redis.Options{Addr: mr.Addr()})
+	t.Cleanup(func() { _ = client.Close() })
+	s := session.New(session.NewRedisDriver(client, 0), &session.Config{Prefix: "test"})
+	ctx := context.Background()
+
+	_, err := s.CreateOrGet(ctx, "k", session.SessionData{"u": "1"})
+	require.NoError(t, err)
+	assert.Greater(t, mr.TTL("k"), 9*time.Minute)
+	got, err := s.Get(ctx, "k")
+	require.NoError(t, err)
+	require.NotNil(t, got)
+	assert.False(t, got.IsExpired())
+}
+
+func TestSession_GetIgnoresExpiredEntry(t *testing.T) {
+	s, driver, _ := setupRedisSession(t)
+	ctx := context.Background()
+	require.NoError(t, driver.Save(ctx, "k", newEntry(-time.Minute))) // the driver keeps it for its own TTL
+	got, err := s.Get(ctx, "k")
+	require.NoError(t, err)
+	assert.Nil(t, got)
+}
