@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"log/slog"
+	"net/http"
+	"net/url"
 	"strings"
 	"testing"
 
@@ -79,10 +81,51 @@ func TestNewRedactHandlerAndRedactAttr(t *testing.T) {
 func TestRedactor_Matching(t *testing.T) {
 	r := newRedactor([]string{" Tax-ID "})
 	for _, k := range []string{"password", "PASSWORD", "db_password", "dbPassword", "x-api-key", "Set-Cookie", "private_key", "tax_id", "credentials"} {
-		assert.True(t, r.sensitive(k), k)
+		assert.True(t, r.sensitivity(k) == secret, k)
 	}
-	for _, k := range []string{"user", "msg", "level", "token_ttl", "tokens", "service", "passwords_checked"} {
-		assert.False(t, r.sensitive(k), k)
+	for _, k := range []string{"privateKey", "PrivateKey", "private.key", "apiKey", "pwd", "user_pwd", "jwt", "dsn", "database-dsn", "senha", "secretKey", "AWS_SECRET_ACCESS_KEY", "connectionString", "taxId"} {
+		assert.True(t, r.sensitivity(k) == secret, k)
+	}
+	for _, k := range []string{"user", "msg", "level", "token_ttl", "token_count", "service", "passwords_checked", "key", "cwd", "public_key"} {
+		assert.False(t, r.sensitivity(k) == secret, k)
 	}
 	assert.NotEmpty(t, DefaultRedactKeys())
+}
+
+// redactedOutputs logs args through both redaction paths: ReplaceAttr and the
+// wrapper of attached handlers.
+func redactedOutputs(args ...any) map[string]string {
+	var replaced, wrapped bytes.Buffer
+	slog.New(slog.NewJSONHandler(&replaced, &slog.HandlerOptions{ReplaceAttr: RedactAttr()})).Info("m", args...)
+	slog.New(NewRedactHandler(slog.NewJSONHandler(&wrapped, nil))).Info("m", args...)
+	return map[string]string{"RedactAttr": replaced.String(), "NewRedactHandler": wrapped.String()}
+}
+
+// Headers and string maps are logged as one value: their sensitive entries are
+// masked by their own key.
+func TestRedact_HeadersAndStringMaps(t *testing.T) {
+	header := http.Header{"Authorization": {"Bearer sec-1"}, "Cookie": {"a=sec-2", "b=sec-3"}, "X-Api-Key": {"sec-4"}, "Accept": {"text/html"}}
+	labels := map[string]string{"dbPassword": "sec-5", "region": "south"}
+	query := url.Values{"access_token": {"sec-6"}, "page": {"7"}}
+	for path, out := range redactedOutputs("headers", header, slog.Group("g", "labels", labels), "query", query) {
+		assert.NotContains(t, out, "sec-", path)
+		for _, kept := range []string{"text/html", "south", `"page":["7"]`, `"Authorization":["[REDACTED]"]`, `"dbPassword":"[REDACTED]"`} {
+			assert.Contains(t, out, kept, path)
+		}
+	}
+	assert.Equal(t, "Bearer sec-1", header.Get("Authorization"), "the caller's map is not changed")
+	assert.Equal(t, "sec-5", labels["dbPassword"])
+}
+
+// Plurals hold secrets as text, but counts as numbers.
+func TestRedact_PluralKeysKeepCounts(t *testing.T) {
+	for path, out := range redactedOutputs(
+		"tokens", []string{"sec-1"}, "passwords", "sec-2", "cookies", "sec-3", slog.Group("secrets", "db", "sec-4"),
+		"max_tokens", 4096, "prompt_tokens", 17.5, slog.Group("tokens", "completion", 21), slog.Group("password", "length", 99)) {
+		assert.NotContains(t, out, "sec-", path)
+		assert.Contains(t, out, `"max_tokens":4096`, path)
+		assert.Contains(t, out, `"prompt_tokens":17.5`, path)
+		assert.Contains(t, out, `"completion":21`, path)
+		assert.Contains(t, out, `"password":{"length":"[REDACTED]"}`, path)
+	}
 }
